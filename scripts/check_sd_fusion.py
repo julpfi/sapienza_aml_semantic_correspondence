@@ -19,8 +19,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from data.datasets import build_dataset  # noqa: E402
+from src.augment import augmentation_enabled  # noqa: E402
 from src.config import get_config  # noqa: E402
 from src.models import build_model  # noqa: E402
+from src.train import configure_trainable  # noqa: E402
 from src.utils.checkpoint import load_model_weights, trainable_state  # noqa: E402
 
 failures = []
@@ -236,7 +238,28 @@ def main():
     with torch.no_grad():
         diff = (mix_model(x) - none_feats).abs().max().item()
     check("model adapter_mix: features equal the fusion 'none' model's at init", diff < 1e-5, f"(max abs diff {diff:.2e})")
-    check("preset unified_lora_large_sd_mix", get_config("unified_lora_large_sd_mix")["fusion"] == "adapter_mix")
+    mix_preset = get_config("unified_lora_large_sd_mix")
+    expected_preset = {"fusion": "adapter_mix", "adapter_layers": 1, "lr_mix": 1e-4, "loss_temperature_start": 0.07,
+                       "loss_temperature": 0.02, "loss_temperature_epochs": 3.0, "flip_augment": True}
+    wrong = {k: mix_preset[k] for k, v in expected_preset.items() if mix_preset[k] != v}
+    check("preset unified_lora_large_sd_mix", not wrong and augmentation_enabled(mix_preset), f"(wrong: {wrong})")
+
+    # 9. Mix group (lr_mix), one block / projection only, no norm layers.
+    groups = {g["name"]: g for g in configure_trainable(mix_model, make_cfg(fusion="adapter_mix", lr_mix=5e-5))}
+    n_fusion = sum(p.numel() for p in mix_model.fusion.parameters())
+    n_mix = sum(p.numel() for p in mix_model.fusion.mix.parameters())
+    check("lr_mix: the mix conv has its own group, every fusion parameter is in exactly one group",
+          groups["mix"]["lr"] == 5e-5 and sum(p.numel() for p in groups["mix"]["params"]) == n_mix
+          and sum(p.numel() for p in groups["adapter"]["params"]) == n_fusion - n_mix)
+    groups = {g["name"]: g for g in configure_trainable(mix_model, make_cfg(fusion="adapter_mix", lr_mix=None))}
+    check("lr_mix None (runs saved before the key): one adapter group with the mix conv",
+          "mix" not in groups and sum(p.numel() for p in groups["adapter"]["params"]) == n_fusion)
+    for layers in (0, 1):
+        small = Fusion("adapter_mix", 768, sd.out_dim, make_cfg(adapter_layers=layers)).eval()
+        diff = (small(dino, feats) - dino).abs().max().item()
+        norms = [type(m).__name__ for m in small.modules() if "Norm" in type(m).__name__]
+        check(f"adapter_mix: adapter_layers={layers} -> {layers} blocks, fused == dino at init, no norm layer",
+              len(small.blocks) == layers and diff < 1e-6 and not norms, f"(max abs diff {diff:.2e}, norms {norms})")
 
     # Last: rounding through fp16 changes the weights of this model.
     fresh.sd.half()  # on CPU the _apply guard must bring the weights back to fp32

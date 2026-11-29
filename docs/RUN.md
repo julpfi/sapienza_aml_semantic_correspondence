@@ -249,6 +249,7 @@ current value. The plan is
 | `sd_up_blocks` | None (only `sd_up_block`) | list of SD decoder blocks, e.g. `[0, 1, 2]` (SD 2.1: 1280 / 1280 / 640 channels, 23 / 46 / 92 cells at 736): each block is resized to the DINOv2 grid and L2-normalised, then concatenated (SD+DINO recipe, D-009) | preset `unified_lora_large_sd` |
 | `sd_noise_samples` | 1 | noise samples averaged at evaluation only (DIFT ensemble); training always uses one. Evaluation time grows with it | 4 in `unified_lora_large_sd` |
 | `adapter_dropout` | 0.0 | Dropout2d on the SD input of the adapter, training only (GeoAware-SC: 0.2) | 0.2 in `unified_lora_large_sd` |
+| `lr_mix` | not in v2 (`BASE` now: 1e-4) | `fusion` `adapter_mix` only: peak lr of the learned mix conv, in its own optimiser group (W&B chart `lr/mix`). None = the mix trains in the adapter group at `lr_adapter` (runs saved before this key) | with `adapter_mix`; read it next to `fusion/mix_*` |
 
 **SD + DINOv2-large (D-009).** Preset `unified_lora_large_sd` = `unified_lora_large` (DINOv2-L, LoRA on the last
 6 blocks) + `fusion` "adapter" + the three keys above. The adapter starts at zero, so at update 0 the model equals
@@ -256,6 +257,14 @@ the DINOv2-L LoRA model. On Colab: `PRESET = "unified_lora_large_sd"`, `FUSION =
 overrides the preset). Decide with `scripts/compare_runs.py` against `unified_lora_large`, seeds 0 and 1, after
 `MODE = "evaluate"` on both. `--fusion` and `--cross-transform` only change new training runs; with `--run`,
 `--resume` or `--ensemble` the saved run keeps its own value and a warning is printed.
+
+**Learned mix (`unified_lora_large_sd_mix`, the active preset).** `unified_lora_large_sd` with `fusion` "adapter_mix":
+`normalize(mix(cat(dino, adapter(sd))))`, with `mix` a 1x1 conv that starts as [I | I], so update 0 is the DINOv2-L LoRA
+model. One bottleneck block (`adapter_layers` 1) and no LayerNorm in the fusion: the last step is the parameter-free
+L2 normalisation that cosine matching needs. `adapter_layers` 0 removes the block and leaves a linear projection.
+Loss temperature 0.07 -> 0.02 over 3 epochs, augmentation on, `lr_mix` 1e-4. On Colab: `BRANCH = "sd"`,
+`PRESET = "unified_lora_large_sd_mix"`, `FUSION = None`. W&B: `lr/mix`, `lr/adapter`, `lr/lora`, and how far the mix
+moved from its start (`fusion/mix_wd_dev`, `fusion/mix_ws_dev`).
 
 **Checkpoints.** LoRA and adapter weights are saved in `best.pt` like the unfrozen blocks (every parameter with
 `requires_grad`); with `ema_decay` the file holds the averaged weights. `--run <run_id>` rebuilds the model from

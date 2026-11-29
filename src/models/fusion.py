@@ -8,6 +8,8 @@
           normalize(mix(cat(dino, s))), mix: 2 * dino_dim -> dino_dim. mix starts as [I | I] (identity on
           both halves), so mix(cat(dino, s)) == dino + s: the "adapter" model, and dino while out is zero.
           The s half must not start at zero: with out also zero, the SD branch would get no gradient at all.
+No LayerNorm anywhere: the last step is only the parameter-free L2 normalisation that cosine matching needs.
+adapter_layers 0 = no bottleneck, only a linear projection of each SD cell (out(inp(sd))).
 """
 
 import torch

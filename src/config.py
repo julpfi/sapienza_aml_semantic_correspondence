@@ -221,6 +221,8 @@ BASE = {
     "adapter_layers": 2,               # bottleneck blocks after the 1x1 input convolution
     "adapter_dim": 256,                # bottleneck width
     "lr_adapter": 3e-4,                # peak lr of the adapter (the old head at 1e-3 flattened the maps); used with fusion only
+    "lr_mix": 1e-4,                    # "adapter_mix": peak lr of the mix conv, its own group (W&B lr/mix); None = in the adapter group.
+                                       # Below lr_adapter: mix starts at [I | I] and also multiplies the DINOv2 features
 
     # --- Transformation-aware additions (branch giuseppe) ---
     # 1. Cross-image spatial context & multi-scale geometric adapter (src/models/cross_transform.py):
@@ -294,7 +296,7 @@ V3_OFF = {
     "cross_transform": False, "object_zoom": False,
     "loss_upsample": 1, "adaptive_pos_radius": False, "lora_train_layernorm": False,
     "val_fold": None, "feature_layers": None, "csls_weight": 0.0,
-    "sd_up_blocks": None, "sd_noise_samples": 1, "adapter_dropout": 0.0,
+    "sd_up_blocks": None, "sd_noise_samples": 1, "adapter_dropout": 0.0, "lr_mix": None,
 }
 
 # v2 values of the training, augmentation and fusion keys that D-008 changed. BASE updated with these = the v2 training
@@ -363,9 +365,16 @@ UNIFIED_LORA_LARGE_SD = {
 # Training augmentation: pair flip (flip_augment) on; rotation 25 deg and crop [0.45, 1.0] from UNIFIED_LORA, the
 # other aug_* probabilities from BASE. flip_test = mirrored-source test at evaluation. grad_clip 15: the SD adapter
 # raises the global gradient norm (docs/explaination.md section 6).
+# One bottleneck block (adapter_layers 1; 0 = linear projection only). The mix conv has its own lr (lr_mix).
+# Loss temperature: linear ramp 0.07 -> 0.02 over the first 3 epochs.
 UNIFIED_LORA_LARGE_SD_MIX = {
     **UNIFIED_LORA_LARGE_SD,
     "fusion": "adapter_mix",
+    "adapter_layers": 1,
+    "lr_mix": 1e-4,
+    "loss_temperature_start": 0.07,
+    "loss_temperature": 0.02,
+    "loss_temperature_epochs": 3.0,
     "flip_augment": True,
     "flip_test": True,
     "grad_clip": 15.0,

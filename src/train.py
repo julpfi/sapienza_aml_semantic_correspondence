@@ -62,6 +62,7 @@ def configure_trainable(model, cfg):
     Head (only runs whose config has head != "none"): lr_head.
     train_mode "lora": one group with the LoRA weights (lr_lora) instead of the blocks and LayerNorm.
     fusion "adapter" or "adapter_mix": one more group with model.fusion (lr_adapter). model.sd is never trained.
+    fusion "adapter_mix" with lr_mix: the mix conv is in its own group "mix" (lr_mix), not in "adapter".
     """
     if cfg["train_mode"] not in TRAIN_MODES:
         raise ValueError(f"train_mode must be one of {TRAIN_MODES}, got {cfg['train_mode']!r}")
@@ -104,7 +105,11 @@ def configure_trainable(model, cfg):
             params.extend(model.backbone.layernorm.parameters())
         add_group("lora", params, cfg["lr_lora"])
     if cfg["fusion"] in ("adapter", "adapter_mix"):
-        add_group("adapter", list(model.fusion.parameters()), cfg["lr_adapter"])
+        split_mix = cfg["fusion"] == "adapter_mix" and cfg["lr_mix"] is not None
+        add_group("adapter", [p for name, p in model.fusion.named_parameters()
+                              if not (split_mix and name.startswith("mix."))], cfg["lr_adapter"])
+        if split_mix:
+            add_group("mix", list(model.fusion.mix.parameters()), cfg["lr_mix"])
     if cfg.get("cross_transform"):
         add_group("cross_transform", list(model.cross_transform.parameters()), cfg["lr_cross"])
     if not groups:
