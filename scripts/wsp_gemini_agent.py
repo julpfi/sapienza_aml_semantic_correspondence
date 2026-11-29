@@ -146,10 +146,13 @@ def shorten_param_name(name: str) -> str:
     s = re.sub(r"^backbone\.model\.encoder\.layer\.(\d+)\.", r"blk\1.", s)
     s = re.sub(r"^backbone\.model\.layers\.(\d+)\.", r"blk\1.", s)
     s = re.sub(r"^backbone\.model\.layer\.(\d+)\.", r"blk\1.", s)
+    s = re.sub(r"^backbone\.blocks\.(\d+)\.", r"blk\1.", s)
     s = s.replace("backbone.model.layernorm.", "ln.")
     s = s.replace("backbone.model.norm.", "ln.")
+    s = s.replace("backbone.layernorm.", "ln.")
     s = s.replace(".attention.attention.", ".attn.")
     s = s.replace(".attention.output.dense.", ".attn.o_proj.")
+    s = s.replace(".attention.", ".attn.")
     s = s.replace(".self_attn.", ".attn.")
     return s
 
@@ -1143,8 +1146,17 @@ class WeightLabEnvironment:
 
 
 # ---------------------------------------------------------------------------
-# 6. Gemini System Prompt & Tool Loop (`google-genai` w/ thought_signature)
+# 6. Gemini 4 Interactions API Loop (`google-genai >= 3.5.0`)
 # ---------------------------------------------------------------------------
+CURRENT_GEMINI_MODELS = (
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
+
 SYSTEM_PROMPT = """You are an expert Neural Network Mechanistic Analyst and Weight-Space Programmer, following the November 2026 Weight-Space Programming methodology:
 - "Sparks of Weight-Space Programming: LLMs can natively read & write neural network weights" (Takehi, Teoh, Zhang & Khattab, MIT CSAIL, Nov 2026)
 - "Training Vision Models for LLM-Driven Weight-Space Programming" / WeightLab (Ropinski & Kranz, Ulm University, Nov 2026)
@@ -1162,7 +1174,7 @@ You are directly inspecting and editing the raw floating-point weight tensors of
 
 ### Strict Rules
 1. **ZERO GRADIENTS:** `.backward()`, optimizers, and gradient estimation are strictly prohibited and blocked.
-2. **SURGICAL PRECISION & COLLATERAL GUARD:** Standard ViTs are not Edit-Ready Trained (`ERT`), so broad random or heavy perturbations break already-correct matches (`broken > fixed`). Always optimize **Net Edit Gain = `fixed - broken`** (and `pck@0.1` + `pck@0.05` / `mean_d_over_L` tie-breakers) while keeping modified weights surgical and sparse!
+2. **SURGICAL PRECISION & COLLATERAL GUARD:** Standard ViTs are not Edit-Ready Trained (`ERT`), so broad random or heavy perturbations break already-correct matches (`broken > fixed`). Always optimize **Net Edit Gain = `fixed - broken`** (and `pck@0.1` + `pck@0.05` / `mean_d_over_L` tie-breakers) while keeping modified weights surgical and sparse inside `editable[...]`!
 3. **PRACTICE vs. BLIND HOLDOUT:** You ONLY see the Practice (`probe`) split. A completely image-disjoint Blind Holdout split will test your chosen snapshot at the very end—so NEVER memorize individual query noise; only keep edits grounded in genuine mechanistic circuit structure (e.g., noisy/mirror-confused LayerNorm channels, specific over-activating LoRA rank-1 slots `0..7`, specific attention heads `0..15`, hubness bias components, or cross-stream fusion weights) that generalize cleanly!
 
 ### Available Persistent Python REPL Environment (`run_python`)
@@ -1184,156 +1196,125 @@ Inside `run_python(code)`, state persists across turns and the following objects
    - Examples of genuine surgical WSP edits to investigate:
      a) **Final `ln.weight` / `ln.bias` metric surgery:** Damp/zero/re-scale the specific small set of channels `c` that consistently push wrong peaks above GT (`err_margin > 0`) while having low `ok_contrib`, or adjust `ln.bias` components aligned with background hubness.
      b) **Targeted LoRA Rank-1 Slot Surgery:** In `o_proj` / `fc2` / `q_proj` / `k_proj` / `v_proj` of top blocks, damp, re-scale, or project out `err_Vh` (orthogonalized against `ok_Vh`!) on the exact `(module, slot)` rank-1 components that drive `wrong_keypoint` or `far_miss` errors.
-     c) **Targeted Attention Head Surgery:** In `o_proj` (base or LoRA input slice `h*head_dim:(h+1)*head_dim`) or `q_proj`/`k_proj`, gently attenuate a specific head `h` that injects mirror-symmetric confusion.
+     c) **Targeted Attention Head Surgery:** Using the LoRA input/output slices `h*head_dim:(h+1)*head_dim` in `o_proj` or `q_proj`/`k_proj`, gently attenuate a specific head `h` that injects mirror-symmetric confusion.
      d) **Composing Complementary Edits:** Whenever an edit achieves `net_fixed_minus_broken > 0` (especially with minimal `broken`!), immediately call `save_checkpoint_state("best_v1")` and test whether stacking a second orthogonal fix improves further (`best_v2`)! If an edit gives `net <= 0` or degrades `pck@0.1`, immediately roll back to your best snapshot.
 4. **Conclude Cleanly:** Before your `eval_probe` budget runs out, restore your single best snapshot (or `"baseline"` if no edit achieved positive net gain) and call `finish_editing(best_snapshot=..., summary=...)` explaining your mechanistic findings and exact numerical edits.
 """
 
 
-def resolve_gemini_model(client, requested: str = "auto") -> str:
-    """Pick the strongest available Gemini reasoning/Pro model on this API key when `requested == 'auto'`."""
-    available = []
-    try:
-        for m in client.models.list():
-            name = getattr(m, "name", "") or ""
-            short = name.replace("models/", "")
-            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-            if actions and not any("generateContent" in str(a) for a in actions):
-                continue
-            if short.startswith("gemini-") and not any(
-                x in short for x in ("embedding", "imagen", "veo", "tts", "audio", "live", "vision", "robotics")
-            ):
-                available.append(short)
-    except Exception as exc:
-        print(f"[Gemini WSP] Warning: client.models.list() failed ({exc}); falling back to default ID.")
-
-    if requested and requested != "auto":
-        clean = requested.replace("models/", "")
-        if available and clean not in available:
-            print(f"[Gemini WSP] Note: requested {clean!r} not listed in {available[:8]}; trying it anyway.")
-        return clean
-
-    # Priority order (newest flagship reasoning Pro models first)
-    priority_regexes = [
-        r"^gemini-4(\.\d+)?-pro",
-        r"^gemini-4-",
-        r"^gemini-3\.1-pro",
-        r"^gemini-3(\.\d+)?-pro",
-        r"^gemini-2\.5-pro",
-        r"^gemini-.*-pro",
-        r"^gemini-3",
-        r"^gemini-2\.5-flash",
-    ]
-    for pat in priority_regexes:
-        matches = sorted([m for m in available if re.search(pat, m)], reverse=True)
-        if matches:
-            chosen = matches[0]
-            print(f"[Gemini WSP] Auto-selected model: {chosen!r} (from {len(available)} available Gemini models)")
-            return chosen
-    return "gemini-2.5-pro"
+def resolve_gemini_model(requested: str = "gemini-4-carbon") -> str:
+    """Resolve and validate the Gemini 4 model identifier (rejecting deprecated legacy IDs)."""
+    if not requested or requested == "auto":
+        return "gemini-4-carbon"
+    clean = requested.replace("models/", "").strip()
+    if clean.startswith(("gemini-2.5-", "gemini-2.0-", "gemini-1.5-")):
+        print(f"[Gemini WSP] Note: {clean!r} is deprecated; substituting 'gemini-4-hydrogen'.")
+        return "gemini-4-hydrogen"
+    return clean
 
 
-def build_gemini_tool_declarations(types_mod):
-    """Build explicit `google.genai.types.Tool` declarations for the 4 WSP actions."""
+def build_interactions_tools() -> list[dict]:
+    """Function declarations for the GA Gemini Interactions API (`client.interactions.create`)."""
     return [
-        types_mod.Tool(
-            function_declarations=[
-                types_mod.FunctionDeclaration(
-                    name="run_python",
-                    description=(
-                        "Execute Python code inside the persistent Weight-Space Programming REPL. "
-                        "Use this to inspect weight tensors (`editable`), trace activations/errors on the "
-                        "Practice split (`query_table`, `trace_query`, `aggregate_circuit_attribution`), "
-                        "read raw floats, and directly modify weight values inside `with torch.no_grad():`."
-                    ),
-                    parameters=types_mod.Schema(
-                        type=types_mod.Type.OBJECT,
-                        properties={
-                            "code": types_mod.Schema(
-                                type=types_mod.Type.STRING,
-                                description="Python source code to run in the persistent stateful REPL.",
-                            ),
-                        },
-                        required=["code"],
-                    ),
-                ),
-                types_mod.FunctionDeclaration(
-                    name="eval_probe",
-                    description=(
-                        "Evaluate the current in-memory model weights on the Practice (`probe`) split "
-                        "(consumes 1 evaluation from your budget) and return PCK@0.10, subgroup PCKs, "
-                        "error breakdown, `fixed`, `broken`, `net_fixed_minus_broken`, and exact weight diff stats."
-                    ),
-                    parameters=types_mod.Schema(
-                        type=types_mod.Type.OBJECT,
-                        properties={
-                            "tag": types_mod.Schema(
-                                type=types_mod.Type.STRING,
-                                description="Short label describing the hypothesis/edit being tested.",
-                            ),
-                        },
-                        required=["tag"],
-                    ),
-                ),
-                types_mod.FunctionDeclaration(
-                    name="save_checkpoint_state",
-                    description="Save a named in-memory snapshot of all editable weights (zero eval budget cost).",
-                    parameters=types_mod.Schema(
-                        type=types_mod.Type.OBJECT,
-                        properties={
-                            "name": types_mod.Schema(
-                                type=types_mod.Type.STRING,
-                                description="Snapshot name, e.g. 'best_v1'.",
-                            ),
-                        },
-                        required=["name"],
-                    ),
-                ),
-                types_mod.FunctionDeclaration(
-                    name="restore_checkpoint_state",
-                    description="Roll back all editable weights to a saved snapshot such as 'baseline' or 'best_v1'.",
-                    parameters=types_mod.Schema(
-                        type=types_mod.Type.OBJECT,
-                        properties={
-                            "name": types_mod.Schema(
-                                type=types_mod.Type.STRING,
-                                description="Snapshot name to restore (e.g. 'baseline').",
-                            ),
-                        },
-                        required=["name"],
-                    ),
-                ),
-                types_mod.FunctionDeclaration(
-                    name="finish_editing",
-                    description=(
-                        "Conclude the Weight-Space Programming session, restore `best_snapshot`, "
-                        "and trigger the one-shot Blind Holdout evaluation gate."
-                    ),
-                    parameters=types_mod.Schema(
-                        type=types_mod.Type.OBJECT,
-                        properties={
-                            "best_snapshot": types_mod.Schema(
-                                type=types_mod.Type.STRING,
-                                description="Name of your winning snapshot to submit to the Blind Holdout gate.",
-                            ),
-                            "summary": types_mod.Schema(
-                                type=types_mod.Type.STRING,
-                                description="Concise mechanistic summary of what you discovered and edited.",
-                            ),
-                        },
-                        required=["best_snapshot", "summary"],
-                    ),
-                ),
-            ]
-        )
+        {
+            "type": "function",
+            "name": "run_python",
+            "description": (
+                "Execute Python code inside the persistent Weight-Space Programming REPL. "
+                "Use this to inspect weight tensors (`editable`), trace activations/errors on the "
+                "Practice split (`query_table`, `trace_query`, `aggregate_circuit_attribution`), "
+                "read raw floats, and directly modify weight values inside `with torch.no_grad():`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Python source code to run in the persistent stateful REPL.",
+                    },
+                },
+                "required": ["code"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "eval_probe",
+            "description": (
+                "Evaluate the current in-memory model weights on the Practice (`probe`) split "
+                "(consumes 1 evaluation from your budget) and return PCK@0.10, subgroup PCKs, "
+                "error breakdown, `fixed`, `broken`, `net_fixed_minus_broken`, and exact weight diff stats."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tag": {
+                        "type": "string",
+                        "description": "Short label describing the hypothesis/edit being tested.",
+                    },
+                },
+                "required": ["tag"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "save_checkpoint_state",
+            "description": "Save a named in-memory snapshot of all editable weights (zero eval budget cost).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Snapshot name, e.g. 'best_v1'.",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "restore_checkpoint_state",
+            "description": "Roll back all editable weights to a saved snapshot such as 'baseline' or 'best_v1'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Snapshot name to restore (e.g. 'baseline').",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "finish_editing",
+            "description": (
+                "Conclude the Weight-Space Programming session, restore `best_snapshot`, "
+                "and trigger the one-shot Blind Holdout evaluation gate."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "best_snapshot": {
+                        "type": "string",
+                        "description": "Name of your winning snapshot to submit to the Blind Holdout gate.",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise mechanistic summary of what you discovered and edited.",
+                    },
+                },
+                "required": ["best_snapshot", "summary"],
+            },
+        },
     ]
 
 
-def _generate_with_retry(client, model_id: str, contents: list, config, max_retries: int = 4):
-    """Call `client.models.generate_content` with exponential backoff on transient 429/503 errors."""
+def _create_interaction_with_retry(client, max_retries: int = 4, **kwargs):
+    """Call `client.interactions.create(...)` with exponential backoff on transient 429/5xx errors."""
     for attempt in range(max_retries):
         try:
-            return client.models.generate_content(model=model_id, contents=contents, config=config)
+            return client.interactions.create(**kwargs)
         except Exception as exc:
             msg = str(exc)
             transient = any(code in msg for code in ("429", "500", "502", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
@@ -1374,15 +1355,15 @@ def build_initial_brief(env: WeightLabEnvironment) -> str:
 
 def run_gemini_wsp_session(
     env: WeightLabEnvironment,
-    gemini_model: str = "auto",
+    gemini_model: str = "gemini-4-carbon",
+    thinking_level: str = "high",
     max_turns: int = 25,
     temperature: float = 0.2,
     client=None,
-    types_mod=None,
     verbose: bool = True,
 ) -> list[dict]:
-    """Drive the multi-turn Gemini Weight-Space Programming agent loop (preserving `thought_signature`)."""
-    if client is None or types_mod is None:
+    """Drive the multi-turn Gemini 4 Weight-Space Programming agent loop over `client.interactions.create`."""
+    if client is None:
         load_secrets(["GEMINI_API_KEY", "GOOGLE_API_KEY"])
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
@@ -1391,48 +1372,61 @@ def run_gemini_wsp_session(
                 "or set `GEMINI_API_KEY=...` in your `.env` / environment."
             )
         from google import genai
-        from google.genai import types as genai_types
 
         client = genai.Client(api_key=api_key)
-        types_mod = genai_types
 
-    model_id = resolve_gemini_model(client, gemini_model)
-    tools = build_gemini_tool_declarations(types_mod)
-    gen_config = types_mod.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
-        tools=tools,
-        temperature=float(temperature),
-    )
+    model_id = resolve_gemini_model(gemini_model)
+    tools = build_interactions_tools()
+    generation_config = {"temperature": float(temperature), "thinking_summaries": "auto"}
+    if thinking_level:
+        generation_config["thinking_level"] = thinking_level
 
-    brief = build_initial_brief(env)
-    if verbose:
-        print("=" * 78)
-        print(f"[Gemini WSP] Starting session with model={model_id!r}, max_turns={max_turns}, budget={env.max_probe_evals}")
-        print(brief)
-        print("=" * 78)
-
-    contents = [types_mod.Content(role="user", parts=[types_mod.Part.from_text(text=brief)])]
+    next_input: str | list[dict] = build_initial_brief(env)
+    prev_interaction_id: str | None = None
     trace_log: list[dict] = []
 
+    if verbose:
+        print("=" * 78)
+        print(
+            f"[Gemini WSP] Starting Interactions session | model={model_id!r} | "
+            f"thinking_level={thinking_level!r} | max_turns={max_turns} | budget={env.max_probe_evals}"
+        )
+        print(next_input)
+        print("=" * 78)
+
     for turn in range(1, int(max_turns) + 1):
-        resp = _generate_with_retry(client, model_id, contents, gen_config)
-        if not getattr(resp, "candidates", None):
-            print(f"[Gemini WSP] Turn {turn}: empty candidates returned; stopping.")
-            break
+        # Note: `tools`, `system_instruction`, and `generation_config` are interaction-scoped,
+        # so they are re-specified on every turn alongside `previous_interaction_id`.
+        req_kwargs = {
+            "model": model_id,
+            "input": next_input,
+            "system_instruction": SYSTEM_PROMPT,
+            "tools": tools,
+            "generation_config": generation_config,
+        }
+        if prev_interaction_id is not None:
+            req_kwargs["previous_interaction_id"] = prev_interaction_id
 
-        cand_content = resp.candidates[0].content
-        # CRITICAL for Gemini 3 / Gemini 4 thinking models: append `cand_content` verbatim so
-        # encrypted `thought_signature` fields on parts remain intact across every tool round-trip!
-        contents.append(cand_content)
+        interaction = _create_interaction_with_retry(client, **req_kwargs)
+        prev_interaction_id = interaction.id
 
-        turn_thoughts, turn_texts, fn_calls = [], [], []
-        for part in cand_content.parts or []:
-            if getattr(part, "thought", False) and getattr(part, "text", None):
-                turn_thoughts.append(part.text)
-            elif getattr(part, "text", None):
-                turn_texts.append(part.text)
-            if getattr(part, "function_call", None) is not None:
-                fn_calls.append(part.function_call)
+        turn_thoughts, turn_texts, fn_steps = [], [], []
+        for step in getattr(interaction, "steps", None) or []:
+            stype = getattr(step, "type", "")
+            if stype == "function_call":
+                fn_steps.append(step)
+            elif stype == "thought":
+                for item in getattr(step, "summary", None) or []:
+                    txt = getattr(item, "text", None)
+                    if txt:
+                        turn_thoughts.append(txt)
+            elif getattr(step, "content", None):
+                for part in step.content:
+                    txt = getattr(part, "text", None)
+                    if txt:
+                        turn_texts.append(txt)
+        if not turn_texts and getattr(interaction, "output_text", None):
+            turn_texts.append(interaction.output_text)
 
         if verbose:
             print(f"\n--- [Turn {turn}/{max_turns} | Probe evals {env.probe_evals_used}/{env.max_probe_evals}] ---")
@@ -1444,37 +1438,31 @@ def run_gemini_wsp_session(
 
         turn_entry = {
             "turn": turn,
+            "interaction_id": interaction.id,
             "thoughts": turn_thoughts,
             "text": turn_texts,
             "tool_calls": [],
         }
 
-        if not fn_calls:
+        if not fn_steps:
             trace_log.append(turn_entry)
-            # Nudge once if the agent hasn't formally called finish_editing yet
             if env.finished_summary is None and turn < max_turns:
-                contents.append(
-                    types_mod.Content(
-                        role="user",
-                        parts=[
-                            types_mod.Part.from_text(
-                                text=(
-                                    f"You have {env.max_probe_evals - env.probe_evals_used} `eval_probe` calls remaining "
-                                    f"and snapshots {sorted(env.snapshots.keys())}. Continue Weight-Space Programming "
-                                    f"via `run_python` / `eval_probe`, or call `finish_editing(best_snapshot, summary)`."
-                                )
-                            )
-                        ],
-                    )
+                next_input = (
+                    f"You have {env.max_probe_evals - env.probe_evals_used} `eval_probe` calls remaining "
+                    f"and snapshots {sorted(env.snapshots.keys())}. Continue Weight-Space Programming "
+                    f"via `run_python` / `eval_probe`, or call `finish_editing(best_snapshot, summary)`."
                 )
                 continue
             break
 
-        fn_response_parts = []
+        fn_results = []
         done = False
-        for fc in fn_calls:
+        for fc in fn_steps:
             fname = fc.name
-            fargs = dict(fc.args or {})
+            raw_args = getattr(fc, "arguments", None) or {}
+            if isinstance(raw_args, str):
+                raw_args = json.loads(raw_args)
+            fargs = dict(raw_args)
             try:
                 if fname == "run_python":
                     code = str(fargs.get("code", ""))
@@ -1510,7 +1498,6 @@ def run_gemini_wsp_session(
                 elif fname == "finish_editing":
                     best_snap = str(fargs.get("best_snapshot", "baseline"))
                     if best_snap not in env.snapshots:
-                        # Save current weights if agent named a new snapshot on the fly
                         env.save_snapshot(best_snap)
                     env.restore_snapshot(best_snap)
                     env.selected_snapshot = best_snap
@@ -1527,15 +1514,21 @@ def run_gemini_wsp_session(
                     print(f"[Tool Error in {fname}] {err_msg}")
                 payload = {"error": err_msg}
 
-            turn_entry["tool_calls"].append({"name": fname, "args": fargs, "result": payload})
-            fn_response_parts.append(types_mod.Part.from_function_response(name=fname, response=payload))
+            turn_entry["tool_calls"].append({"id": fc.id, "name": fname, "args": fargs, "result": payload})
+            fn_results.append(
+                {
+                    "type": "function_result",
+                    "name": fname,
+                    "call_id": fc.id,
+                    "result": [{"type": "text", "text": json.dumps(payload, default=str)}],
+                }
+            )
 
         trace_log.append(turn_entry)
-        contents.append(types_mod.Content(role="user", parts=fn_response_parts))
+        next_input = fn_results
         if done:
             break
 
-    # If max_turns hit without explicit finish_editing, pick the best snapshot or auto-save if current is best
     if env.finished_summary is None:
         best_snap = "baseline"
         if "best" in env.snapshots:
@@ -1558,7 +1551,12 @@ def main(argv=None):
     parser.add_argument("--source-run", default="", help="Trained run_id in outputs/ (e.g. 20261123-115040_train)")
     parser.add_argument("--preset", default="unified_lora_large", help="Preset if --source-run is empty")
     parser.add_argument("--export-run", default="", help="Output run_id folder for the WSP-edited checkpoint")
-    parser.add_argument("--gemini-model", default="auto", help="Gemini model ID (default: auto-select strongest Pro)")
+    parser.add_argument(
+        "--gemini-model",
+        default="gemini-4-carbon",
+        help=f"Gemini 4 model ID (default: gemini-4-carbon; options: {', '.join(CURRENT_GEMINI_MODELS)})",
+    )
+    parser.add_argument("--thinking-level", default="high", help="Thinking level: low | medium | high")
     parser.add_argument("--max-turns", type=int, default=25, help="Max multi-turn reasoning steps for the Gemini agent")
     parser.add_argument("--max-probe-evals", type=int, default=18, help="Practice split evaluation budget")
     parser.add_argument("--probe-fraction", type=float, default=0.5, help="Share of val queries in Practice split")
@@ -1578,6 +1576,7 @@ def main(argv=None):
     trace = run_gemini_wsp_session(
         env,
         gemini_model=args.gemini_model,
+        thinking_level=args.thinking_level,
         max_turns=args.max_turns,
         verbose=True,
     )
