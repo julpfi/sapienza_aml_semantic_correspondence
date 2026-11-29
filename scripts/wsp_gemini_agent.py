@@ -1507,14 +1507,39 @@ def build_interactions_tools() -> list[dict]:
     ]
 
 
-def _create_interaction_with_retry(client, max_retries: int = 4, **kwargs):
-    """Call `client.interactions.create(...)` with exponential backoff on transient 429/5xx errors."""
+def _create_interaction_with_retry(client, max_retries: int = 4, stream_thoughts: bool = False, **kwargs):
+    """Call `client.interactions.create(...)` with exponential backoff and optional live SSE streaming."""
     for attempt in range(max_retries):
         try:
-            return client.interactions.create(**kwargs)
+            if not stream_thoughts:
+                return client.interactions.create(**kwargs)
+            final_interaction = None
+            printed_header = False
+            for event in client.interactions.create(stream=True, **kwargs):
+                etype = getattr(event, "event_type", "")
+                if etype == "step.delta":
+                    delta = getattr(event, "delta", None)
+                    dtype = getattr(delta, "type", "")
+                    if dtype == "thought_summary":
+                        txt = getattr(getattr(delta, "content", None), "text", None) or getattr(delta, "text", None)
+                        if txt:
+                            if not printed_header:
+                                print("[Agent Thinking] ", end="", flush=True)
+                                printed_header = True
+                            print(txt, end="", flush=True)
+                elif etype == "interaction.completed":
+                    final_interaction = event.interaction
+            if printed_header:
+                print(flush=True)
+            if final_interaction is not None:
+                return final_interaction
+            raise RuntimeError("SSE stream ended without interaction.completed event.")
         except Exception as exc:
             msg = str(exc)
-            transient = any(code in msg for code in ("429", "500", "502", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
+            transient = any(
+                code in msg
+                for code in ("429", "500", "502", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "Timeout", "timed out")
+            )
             if not transient or attempt == max_retries - 1:
                 raise
             wait_s = 5.0 * (2 ** attempt)
@@ -1602,7 +1627,7 @@ def run_gemini_wsp_session(
             )
         from google import genai
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options={"timeout": 180_000})
 
     model_id = resolve_gemini_model(gemini_model)
     tools = build_interactions_tools()
@@ -1636,7 +1661,8 @@ def run_gemini_wsp_session(
         if prev_interaction_id is not None:
             req_kwargs["previous_interaction_id"] = prev_interaction_id
 
-        interaction = _create_interaction_with_retry(client, **req_kwargs)
+        use_stream = bool(verbose and client.__class__.__name__ != "SimpleNamespace")
+        interaction = _create_interaction_with_retry(client, stream_thoughts=use_stream, **req_kwargs)
         prev_interaction_id = interaction.id
 
         turn_thoughts, turn_texts, fn_steps = [], [], []
