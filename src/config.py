@@ -434,6 +434,7 @@ DINOV3_LORA_LARGE_SD = {
     "adapter_layers": 1,
     "adapter_dim": 256,
     "adapter_dropout": 0.2,
+    "epochs": 8,
 }
 
 # Pure Diffusion Hyperfeatures (zero DINOv2; 100% Part-2 compliant):
