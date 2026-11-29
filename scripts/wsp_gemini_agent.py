@@ -1512,15 +1512,33 @@ def _create_interaction_with_retry(client, max_retries: int = 4, stream_thoughts
     for attempt in range(max_retries):
         try:
             if not stream_thoughts:
-                return client.interactions.create(**kwargs)
+                return client.interactions.create(timeout=120.0, **kwargs)
             final_interaction = None
             printed_header = False
-            for event in client.interactions.create(stream=True, **kwargs):
+            for event in client.interactions.create(stream=True, timeout=120.0, **kwargs):
                 etype = getattr(event, "event_type", "")
-                if etype == "step.delta":
+                if etype == "interaction.created":
+                    print("[Gemini WSP] Connected (stream open), waiting for model steps...", flush=True)
+                elif etype == "step.start":
+                    step = getattr(event, "step", None)
+                    stype = getattr(step, "type", "")
+                    if stype == "thought":
+                        for s_item in getattr(step, "summary", None) or []:
+                            txt = getattr(s_item, "text", None)
+                            if txt:
+                                if not printed_header:
+                                    print("[Agent Thinking] ", end="", flush=True)
+                                    printed_header = True
+                                print(txt, end="", flush=True)
+                    elif stype == "function_call":
+                        if printed_header:
+                            print(flush=True)
+                            printed_header = False
+                        print(f"[Agent Calling] {getattr(step, 'name', 'tool')}...", flush=True)
+                elif etype == "step.delta":
                     delta = getattr(event, "delta", None)
                     dtype = getattr(delta, "type", "")
-                    if dtype == "thought_summary":
+                    if dtype in ("thought_summary", "thought"):
                         txt = getattr(getattr(delta, "content", None), "text", None) or getattr(delta, "text", None)
                         if txt:
                             if not printed_header:
@@ -1661,6 +1679,8 @@ def run_gemini_wsp_session(
         if prev_interaction_id is not None:
             req_kwargs["previous_interaction_id"] = prev_interaction_id
 
+        if verbose:
+            print(f"[Gemini WSP] Turn {turn}: sending request to {model_id!r}...", flush=True)
         use_stream = bool(verbose and client.__class__.__name__ != "SimpleNamespace")
         interaction = _create_interaction_with_retry(client, stream_thoughts=use_stream, **req_kwargs)
         prev_interaction_id = interaction.id
