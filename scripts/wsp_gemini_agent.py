@@ -402,6 +402,10 @@ FORBIDDEN_PATTERNS = (
     "set_grad_enabled(True",
     "holdout",
     "_holdout",
+    "test.csv",
+    "test_csv",
+    "test_pairs",
+    "images/test",
     "__subclasses__",
     "gc.get_objects",
 )
