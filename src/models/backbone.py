@@ -61,19 +61,24 @@ class DinoBackbone(nn.Module):
         if local_dir.is_dir():
             self.model = AutoModel.from_pretrained(local_dir, **attn)
         else:
-            self.model = AutoModel.from_pretrained(cfg["model_id"], revision=cfg["model_revision"], **attn)
+            load_kw = dict(attn)
+            if cfg.get("model_revision"):
+                load_kw["revision"] = cfg["model_revision"]
+            self.model = AutoModel.from_pretrained(cfg["model_id"], **load_kw)
         config = self.model.config
         self.out_dim = config.hidden_size * (len(self.feature_layers) if self.feature_layers else 1)
         self.patch_size = config.patch_size
         self.num_registers = int(getattr(config, "num_register_tokens", 0) or 0)
         self.num_prefix = 1 + self.num_registers
-        self.blocks = self.model.encoder.layer
-        self.layernorm = self.model.layernorm
+        # DINOv2 uses model.encoder.layer + model.layernorm; DINOv3 uses model.layer + model.norm.
+        self.blocks = self.model.encoder.layer if hasattr(self.model, "encoder") else self.model.layer
+        self.layernorm = self.model.layernorm if hasattr(self.model, "layernorm") else self.model.norm
         if cfg["image_size"] % self.patch_size:
             raise ValueError(f"image_size {cfg['image_size']} must be a multiple of the patch size {self.patch_size}")
 
-        # torch.hub models with registers already use the transformers behaviour (size, antialias).
-        if cfg["pos_embed_interp"] == "hub" and self.num_registers == 0:
+        # torch.hub models with registers (and RoPE DINOv3) already use the transformers behaviour.
+        if (cfg["pos_embed_interp"] == "hub" and self.num_registers == 0
+                and hasattr(self.model.embeddings, "interpolate_pos_encoding")):
             emb = self.model.embeddings
             emb.hub_interp_offset = cfg["pos_embed_interp_offset"]
             emb.interpolate_pos_encoding = types.MethodType(_hub_interpolate_pos_encoding, emb)

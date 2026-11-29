@@ -411,6 +411,31 @@ UNIFIED_LORA_LARGE_SD_V2 = {
     "sd_image_size": 736,
 }
 
+# DINOv3-Large (RoPE + 4 registers + Gram anchoring, patch_size=16) at 736px -> exact 46x46 grid.
+DINOV3_LORA_LARGE = {
+    **UNIFIED_LORA_LARGE,
+    "model_id": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+    "model_revision": None,
+    "pos_embed_interp": "hf",
+    "image_size": 736,
+    "lora_targets": ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj", "gate_proj"],
+}
+
+# Option A: DINOv3-Large LoRA + Slim Zero-Init Residual SD 2.1 Adapter (736px / 736px -> exact 46x46 match).
+# ~0.91M DINOv3 LoRA + 1.80M slim SD adapter = ~2.71M trainable params.
+DINOV3_LORA_LARGE_SD = {
+    **DINOV3_LORA_LARGE,
+    "fusion": "adapter",
+    "sd_image_size": 736,
+    "sd_timestep": 261,
+    "sd_up_blocks": [0, 1, 2],
+    "sd_noise_samples": 4,
+    "adapter_bottleneck": True,
+    "adapter_layers": 1,
+    "adapter_dim": 256,
+    "adapter_dropout": 0.2,
+}
+
 # Pure Diffusion Hyperfeatures (zero DINOv2; 100% Part-2 compliant):
 # Native 768x768 SD 2.1 multi-scale features (mid_block + up_blocks[0, 1, 2]: 12x12, 24x24, 48x48, 96x96)
 # aggregated via orthogonal 1x1 stems + native-scale residual bottlenecks into a clean 256-d 96x96 descriptor map.
@@ -481,6 +506,8 @@ PRESETS = {
     "unified_lora_large_sd_t100": UNIFIED_LORA_LARGE_SD_T100,
     "unified_lora_large_sd_hi": UNIFIED_LORA_LARGE_SD_HI,
     "unified_lora_large_sd_v2": UNIFIED_LORA_LARGE_SD_V2,
+    "dinov3_lora_large": DINOV3_LORA_LARGE,
+    "dinov3_lora_large_sd": DINOV3_LORA_LARGE_SD,
     "sd_pure": SD_PURE,
     "sd_pure_frozen": SD_PURE_FROZEN,
     "cleandift_hyper": CLEANDIFT_HYPER,
