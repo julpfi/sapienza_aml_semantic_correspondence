@@ -44,7 +44,8 @@ def apply_lora(backbone, cfg):
         raise ValueError(f"lora_blocks must be >= 1, got {cfg['lora_blocks']}")
     targets = tuple(cfg.get("lora_targets", ("q_proj", "v_proj")))
     for block in list(backbone.blocks)[-cfg["lora_blocks"]:]:
-        parents = [p for p in (getattr(block, "attention", None), getattr(block, "mlp", None)) if p is not None]
+        parents = [getattr(block, a, None) for a in ("attention", "self_attn", "mlp")]
+        parents = [p for p in parents if p is not None]
         for parent in parents:
             for name in targets:
                 layer = getattr(parent, name, None)

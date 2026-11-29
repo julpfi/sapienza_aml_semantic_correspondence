@@ -70,9 +70,20 @@ class DinoBackbone(nn.Module):
         self.patch_size = config.patch_size
         self.num_registers = int(getattr(config, "num_register_tokens", 0) or 0)
         self.num_prefix = 1 + self.num_registers
-        # DINOv2 uses model.encoder.layer + model.layernorm; DINOv3 uses model.layer + model.norm.
-        self.blocks = self.model.encoder.layer if hasattr(self.model, "encoder") else self.model.layer
-        self.layernorm = self.model.layernorm if hasattr(self.model, "layernorm") else self.model.norm
+        # Resolve transformer blocks & final LayerNorm across HF DINOv2 / DINOv3 layouts.
+        self.blocks = (
+            getattr(getattr(self.model, "encoder", None), "layer", None)
+            or getattr(self.model, "layer", None)
+            or getattr(self.model, "layers", None)
+            or getattr(getattr(self.model, "model", None), "layer", None)
+            or getattr(getattr(self.model, "model", None), "layers", None)
+            or max((m for m in self.model.modules() if isinstance(m, nn.ModuleList)), key=len)
+        )
+        self.layernorm = (
+            getattr(self.model, "layernorm", None)
+            or getattr(self.model, "norm", None)
+            or getattr(self.model, "layer_norm", None)
+        )
         if cfg["image_size"] % self.patch_size:
             raise ValueError(f"image_size {cfg['image_size']} must be a multiple of the patch size {self.patch_size}")
 
