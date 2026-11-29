@@ -43,6 +43,9 @@ def parse_args(argv=None):
     parser.add_argument("--cross-transform", action=argparse.BooleanOptionalAction, default=None,
                         help="Override cfg['cross_transform'] for new runs")
     parser.add_argument("--fusion", default=None, help="Override cfg['fusion'] for new runs")
+    parser.add_argument("--epochs", type=int, default=None, help="Override cfg['epochs'] for training")
+    parser.add_argument("--train-on-val", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override cfg['train_on_val'] (train on 100%% of pairs, no val split)")
     parser.add_argument("--val-fold", type=int, default=None,
                         help="Image-disjoint validation fold (0..4; -1 = legacy val_pair_ids.json)")
     parser.add_argument("--csls-weight", type=float, default=None,
@@ -69,7 +72,8 @@ def _apply_cli_overrides(cfg, args):
     old_sd_grid = int(cfg.get("sd_out_grid", 46))
     for attr, key in (("image_size", "image_size"), ("soft_window", "soft_window"),
                       ("soft_temperature", "soft_temperature"), ("flip_test", "flip_test"),
-                      ("object_zoom", "object_zoom"), ("csls_weight", "csls_weight")):
+                      ("object_zoom", "object_zoom"), ("csls_weight", "csls_weight"),
+                      ("epochs", "epochs"), ("train_on_val", "train_on_val")):
         val = getattr(args, attr)
         if val is not None:
             cfg[key] = val
