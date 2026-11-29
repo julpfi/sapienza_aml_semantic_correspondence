@@ -517,8 +517,10 @@ def train(cfg, model, run_id, run_dir, resume=False):
     # Training is over, so last.pt (weights + optimiser state, ~3x best.pt) is no longer needed on Drive.
     checkpoint_path(run_dir, "last.pt").unlink(missing_ok=True)
     if wandb_run:
-        wandb_run.summary["best_pck"] = best
+        best_val = best if math.isfinite(best) else None
+        if best_val is not None:
+            wandb_run.summary["best_pck"] = best_val
         if cfg["publish_best"]:
-            publish_best(run_dir, run_id, {"score": best, "git_commit": git_commit()})
+            publish_best(run_dir, run_id, {"score": best_val, "git_commit": git_commit()})
         wandb_run.finish()
     return best
