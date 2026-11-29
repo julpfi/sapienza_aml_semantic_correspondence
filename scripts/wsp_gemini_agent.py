@@ -22,11 +22,13 @@ import argparse
 import ast
 from collections import OrderedDict, defaultdict
 import copy
+import hashlib
 import io
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import sys
 import time
@@ -61,7 +63,28 @@ from src.models.matching import (
 from src.models.zoom import _sample_stage1_into_crop, bbox_crop
 from src.utils.checkpoint import load_model_weights, save_checkpoint, trainable_state
 from src.utils.env import load_secrets
-from src.utils.run import git_commit, load_run_config, run_dir_for
+from src.utils.run import git_commit, load_run_config, run_dir_for, seed_everything
+
+
+def sha256_file(path: Path) -> str | None:
+    if path is None or not Path(path).is_file():
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_tensors(state_dict: dict[str, torch.Tensor]) -> str:
+    h = hashlib.sha256()
+    for k in sorted(state_dict.keys()):
+        t = state_dict[k].detach().cpu().contiguous()
+        h.update(k.encode("utf-8"))
+        h.update(str(tuple(t.shape)).encode("utf-8"))
+        h.update(str(t.dtype).encode("utf-8"))
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +439,7 @@ class WeightLabEnvironment:
         object_zoom: bool = True,
         probe_fraction: float = 0.5,
         split_seed: int = 42,
+        seed: int = 42,
         max_probe_evals: int = 20,
         batch_size: int = 8,
     ):
@@ -429,10 +453,15 @@ class WeightLabEnvironment:
             self.cfg = base_cfg
             self.run_dir = None
         self.cfg["object_zoom"] = bool(object_zoom)
+        self.seed = int(seed)
+        self.split_seed = int(split_seed)
+        self.probe_fraction = float(probe_fraction)
+        seed_everything(self.seed, bool(self.cfg.get("deterministic", True)))
         self.device = device or resolved_device(self.cfg)
         self.batch_size = int(batch_size)
         self.max_probe_evals = int(max_probe_evals)
         self.probe_evals_used = 0
+        self.repl_exec_count = 0
 
         self.model = build_model(self.cfg, self.device)
         ckpt_keys = None
@@ -1033,6 +1062,8 @@ class WeightLabEnvironment:
     def run_python(self, code: str, max_output_chars: int = 8000) -> str:
         """Execute gradient-free Weight-Space Programming Python code in the persistent REPL."""
         check_code_allowed(code)
+        self.repl_exec_count += 1
+        seed_everything(self.seed + self.repl_exec_count, bool(self.cfg.get("deterministic", True)))
         buf_out, buf_err = io.StringIO(), io.StringIO()
         torch.set_grad_enabled(False)
         try:
@@ -1111,27 +1142,141 @@ class WeightLabEnvironment:
             "weight_diff": self.weight_diff_summary(),
         }
 
-    def export_run(self, export_run_id: str, snapshot: str, gate_report: dict, agent_trace: list[dict]) -> Path:
-        """Write edited checkpoint + config.json + full WSP audit trace to `<output_dir>/<export_run_id>/`."""
+    def build_sparse_patch(self, snapshot: str, ref: str = "baseline") -> dict[str, dict]:
+        """Extract exact sparse coordinate-level diff `{full_name: {indices, baseline_values, edited_values, shape}}`."""
+        base = self.snapshots[ref]
+        target = self.snapshots[snapshot]
+        patch = OrderedDict()
+        for alias in self.editable:
+            b = base[alias].detach().cpu()
+            e = target[alias].detach().cpu()
+            b_flat = b.reshape(-1)
+            e_flat = e.reshape(-1)
+            mask = (e_flat.float() - b_flat.float()).abs() > 0.0
+            if bool(mask.any()):
+                idx = torch.nonzero(mask, as_tuple=False).squeeze(-1).to(torch.int64)
+                full_name = self.alias_to_full.get(alias, alias)
+                patch[full_name] = {
+                    "alias": alias,
+                    "shape": tuple(e.shape),
+                    "dtype": str(e.dtype),
+                    "indices": idx,
+                    "baseline_values": b_flat[idx].clone(),
+                    "edited_values": e_flat[idx].clone(),
+                }
+        return patch
+
+    def apply_sparse_patch(self, patch: dict[str, dict], snapshot_name: str = "patched") -> dict:
+        """Deterministically apply a saved `wsp_patch.pt` onto `"baseline"` (bit-exact across CPU/GPU)."""
+        self.restore_snapshot("baseline")
+        full_to_alias = {v: k for k, v in self.alias_to_full.items()}
+        with torch.no_grad():
+            for full_name, entry in patch.items():
+                alias = entry.get("alias") or full_to_alias.get(full_name, full_name)
+                if alias not in self.editable:
+                    raise KeyError(f"Patch references unknown editable tensor {alias!r} ({full_name!r})")
+                param = self.editable[alias]
+                if tuple(param.shape) != tuple(entry["shape"]):
+                    raise ValueError(f"Shape mismatch for {alias}: {tuple(param.shape)} vs {tuple(entry['shape'])}")
+                flat = param.reshape(-1)
+                idx = entry["indices"].to(device=param.device, dtype=torch.long)
+                vals = entry["edited_values"].to(device=param.device, dtype=param.dtype)
+                flat.index_copy_(0, idx, vals)
+        self.save_snapshot(snapshot_name)
+        self.selected_snapshot = snapshot_name
+        return self.weight_diff_summary()
+
+    def generate_replay_script(self, export_run_id: str, snapshot: str, agent_trace: list[dict]) -> str:
+        """Render a standalone, human-readable, zero-API Python script reproducing every WSP step."""
+        lines = [
+            '"""Auto-generated deterministic Weight-Space Programming replay script (zero API calls)."""',
+            "",
+            "from pathlib import Path",
+            "import sys",
+            "",
+            "REPO_ROOT = Path(__file__).resolve().parents[2]",
+            "if str(REPO_ROOT) not in sys.path:",
+            "    sys.path.insert(0, str(REPO_ROOT))",
+            "",
+            "from scripts.wsp_gemini_agent import WeightLabEnvironment",
+            "",
+            "",
+            "def main():",
+            f"    env = WeightLabEnvironment(",
+            f"        source_run={self.source_run!r} or None,",
+            f"        preset={self.cfg.get('preset', 'unified_lora_large')!r},",
+            f"        object_zoom={bool(self.cfg.get('object_zoom', True))!r},",
+            f"        probe_fraction={self.probe_fraction!r},",
+            f"        split_seed={self.split_seed!r},",
+            f"        seed={self.seed!r},",
+            f"        max_probe_evals={max(self.max_probe_evals, self.probe_evals_used + 4)!r},",
+            "    )",
+        ]
+        for turn_entry in agent_trace:
+            t_num = turn_entry.get("turn")
+            for tc in turn_entry.get("tool_calls", []):
+                fn = tc["name"]
+                args = tc.get("args", {})
+                if fn == "run_python":
+                    lines.append(f"    # Turn {t_num}: run_python")
+                    lines.append(f"    env.run_python({args.get('code', '')!r})")
+                elif fn == "save_checkpoint_state":
+                    lines.append(f"    env.save_snapshot({args.get('name', 'snap')!r})")
+                elif fn == "restore_checkpoint_state":
+                    lines.append(f"    env.restore_snapshot({args.get('name', 'baseline')!r})")
+                elif fn == "finish_editing":
+                    bs = args.get("best_snapshot", snapshot)
+                    lines.append(f"    if {bs!r} not in env.snapshots:")
+                    lines.append(f"        env.save_snapshot({bs!r})")
+                    lines.append(f"    env.restore_snapshot({bs!r})")
+                    lines.append(f"    env.selected_snapshot = {bs!r}")
+        lines.extend([
+            f"    gate = env.run_blind_holdout_gate({snapshot!r})",
+            f"    print('Replayed WSP run ->', {export_run_id!r}, gate)",
+            "",
+            "",
+            'if __name__ == "__main__":',
+            "    main()",
+            "",
+        ])
+        return "\n".join(lines)
+
+    def export_run(
+        self,
+        export_run_id: str,
+        snapshot: str,
+        gate_report: dict,
+        agent_trace: list[dict],
+        gemini_model: str = "gemini-4-carbon",
+        thinking_level: str = "high",
+    ) -> Path:
+        """Write edited checkpoint + sparse patch + deterministic replay script + SHA-256 manifest."""
         self.restore_snapshot(snapshot)
         out_dir = Path(self.cfg["output_dir"]) / export_run_id
         out_dir.mkdir(parents=True, exist_ok=True)
 
         cfg_out = copy.deepcopy(self.cfg)
-        # Ensure all modified parameters are saved in trainable_state by marking modified ones temporarily
         saved_state = trainable_state(self.model)
         for alias, tensor in self.editable.items():
             full_name = self.alias_to_full.get(alias, alias)
             saved_state[full_name] = tensor.detach().cpu().clone()
 
+        patch = self.build_sparse_patch(snapshot=snapshot, ref="baseline")
+        patch_path = out_dir / "wsp_patch.pt"
+        torch.save(patch, patch_path)
+
+        replay_py_path = out_dir / "replay_wsp.py"
+        replay_py_path.write_text(self.generate_replay_script(export_run_id, snapshot, agent_trace))
+
         cfg_out["wsp_source_run"] = self.source_run
         cfg_out["wsp_snapshot"] = snapshot
+        cfg_out["wsp_seed"] = self.seed
+        cfg_out["wsp_split_seed"] = self.split_seed
+        cfg_out["wsp_probe_fraction"] = self.probe_fraction
         cfg_out["wsp_gate_report"] = gate_report
         (out_dir / "config.json").write_text(json.dumps(cfg_out, indent=2, default=str) + "\n")
-        (out_dir / "wsp_agent_trace.json").write_text(
-            json.dumps({"gate": gate_report, "eval_history": self.eval_history, "trace": agent_trace}, indent=2, default=str) + "\n"
-        )
-        save_checkpoint(
+
+        ckpt_file = save_checkpoint(
             {
                 "model": saved_state,
                 "epoch": -1,
@@ -1141,6 +1286,54 @@ class WeightLabEnvironment:
             },
             out_dir,
             "best.pt",
+        )
+
+        src_ckpt_path = (self.run_dir / "checkpoints" / "best.pt") if self.run_dir is not None else None
+        try:
+            import importlib.metadata as _im
+
+            genai_ver = _im.version("google-genai")
+        except Exception:
+            genai_ver = "not_installed"
+
+        manifest = {
+            "export_run_id": export_run_id,
+            "source_run": self.source_run,
+            "selected_snapshot": snapshot,
+            "seed": self.seed,
+            "split_seed": self.split_seed,
+            "probe_fraction": self.probe_fraction,
+            "object_zoom": bool(self.cfg.get("object_zoom", True)),
+            "gemini_model": gemini_model,
+            "thinking_level": thinking_level,
+            "git_commit": git_commit(),
+            "environment": {
+                "python": platform.python_version(),
+                "torch": torch.__version__,
+                "google_genai": genai_ver,
+                "device": str(self.device),
+                "cuda_device_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+            },
+            "checksums_sha256": {
+                "source_best_pt": sha256_file(src_ckpt_path),
+                "exported_best_pt": sha256_file(ckpt_file),
+                "exported_tensors": sha256_tensors(saved_state),
+                "wsp_patch_pt": sha256_file(patch_path),
+            },
+            "split_query_ids": {
+                "probe": [s["query_id"] for s in self.probe_samples],
+                "blind_holdout": [s["query_id"] for s in self.__holdout_samples],
+            },
+            "gate": gate_report,
+        }
+        (out_dir / "wsp_manifest.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
+        (out_dir / "wsp_agent_trace.json").write_text(
+            json.dumps(
+                {"manifest": manifest, "eval_history": self.eval_history, "trace": agent_trace},
+                indent=2,
+                default=str,
+            )
+            + "\n"
         )
         return out_dir
 
@@ -1353,12 +1546,44 @@ def build_initial_brief(env: WeightLabEnvironment) -> str:
     )
 
 
+def replay_wsp_trace(env: WeightLabEnvironment, trace_source: str | Path, verbose: bool = True) -> list[dict]:
+    """Deterministically replay a recorded `wsp_agent_trace.json` (or exported WSP run folder) offline
+    with ZERO Gemini API calls!
+    """
+    p = Path(trace_source)
+    trace_file = (p / "wsp_agent_trace.json") if p.is_dir() else p
+    payload = json.loads(trace_file.read_text())
+    trace_entries = payload.get("trace", [])
+    if verbose:
+        print(f"[WSP Replay] Re-executing {len(trace_entries)} recorded turns from {trace_file} (zero API calls)...")
+
+    for turn_entry in trace_entries:
+        for tc in turn_entry.get("tool_calls", []):
+            fn = tc["name"]
+            fargs = tc.get("args", {})
+            if fn == "run_python":
+                env.run_python(str(fargs.get("code", "")))
+            elif fn == "eval_probe":
+                env.eval_probe(tag=str(fargs.get("tag", "")))
+            elif fn == "save_checkpoint_state":
+                env.save_snapshot(str(fargs.get("name", "snap")))
+            elif fn == "restore_checkpoint_state":
+                env.restore_snapshot(str(fargs.get("name", "baseline")))
+            elif fn == "finish_editing":
+                best_snap = str(fargs.get("best_snapshot", "baseline"))
+                if best_snap not in env.snapshots:
+                    env.save_snapshot(best_snap)
+                env.restore_snapshot(best_snap)
+                env.selected_snapshot = best_snap
+                env.finished_summary = str(fargs.get("summary", ""))
+    return trace_entries
+
+
 def run_gemini_wsp_session(
     env: WeightLabEnvironment,
     gemini_model: str = "gemini-4-carbon",
     thinking_level: str = "high",
     max_turns: int = 25,
-    temperature: float = 0.2,
     client=None,
     verbose: bool = True,
 ) -> list[dict]:
@@ -1377,7 +1602,7 @@ def run_gemini_wsp_session(
 
     model_id = resolve_gemini_model(gemini_model)
     tools = build_interactions_tools()
-    generation_config = {"temperature": float(temperature), "thinking_summaries": "auto"}
+    generation_config: dict = {"seed": int(env.seed), "thinking_summaries": "auto"}
     if thinking_level:
         generation_config["thinking_level"] = thinking_level
 
@@ -1557,13 +1782,36 @@ def main(argv=None):
         help=f"Gemini 4 model ID (default: gemini-4-carbon; options: {', '.join(CURRENT_GEMINI_MODELS)})",
     )
     parser.add_argument("--thinking-level", default="high", help="Thinking level: low | medium | high")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG & Gemini decoding seed")
     parser.add_argument("--max-turns", type=int, default=25, help="Max multi-turn reasoning steps for the Gemini agent")
     parser.add_argument("--max-probe-evals", type=int, default=18, help="Practice split evaluation budget")
     parser.add_argument("--probe-fraction", type=float, default=0.5, help="Share of val queries in Practice split")
     parser.add_argument("--split-seed", type=int, default=42, help="Seed for image-disjoint Probe/Holdout split")
     parser.add_argument("--object-zoom", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--always-export", action="store_true", help="Export even if Blind Holdout delta <= 0")
+    parser.add_argument(
+        "--replay",
+        default="",
+        help="Offline zero-API replay: path to an exported WSP run folder or wsp_agent_trace.json",
+    )
+    parser.add_argument(
+        "--apply-patch",
+        default="",
+        help="Offline bit-exact patch: path to an exported WSP run folder or wsp_patch.pt",
+    )
     args = parser.parse_args(argv)
+
+    # Auto-hydrate source_run & split settings from manifest when replaying or patching
+    if args.replay or args.apply_patch:
+        ref_path = Path(args.replay or args.apply_patch)
+        manifest_file = (ref_path / "wsp_manifest.json") if ref_path.is_dir() else (ref_path.parent / "wsp_manifest.json")
+        if manifest_file.is_file():
+            mf = json.loads(manifest_file.read_text())
+            if not args.source_run and mf.get("source_run"):
+                args.source_run = mf["source_run"]
+            args.seed = int(mf.get("seed", args.seed))
+            args.split_seed = int(mf.get("split_seed", args.split_seed))
+            args.probe_fraction = float(mf.get("probe_fraction", args.probe_fraction))
 
     env = WeightLabEnvironment(
         source_run=args.source_run or None,
@@ -1571,15 +1819,26 @@ def main(argv=None):
         object_zoom=args.object_zoom,
         probe_fraction=args.probe_fraction,
         split_seed=args.split_seed,
-        max_probe_evals=args.max_probe_evals,
+        seed=args.seed,
+        max_probe_evals=max(args.max_probe_evals, 64) if args.replay else args.max_probe_evals,
     )
-    trace = run_gemini_wsp_session(
-        env,
-        gemini_model=args.gemini_model,
-        thinking_level=args.thinking_level,
-        max_turns=args.max_turns,
-        verbose=True,
-    )
+    if args.apply_patch:
+        p = Path(args.apply_patch)
+        patch_file = (p / "wsp_patch.pt") if p.is_dir() else p
+        patch = torch.load(patch_file, map_location="cpu", weights_only=False)
+        env.apply_sparse_patch(patch, snapshot_name="patched")
+        trace = []
+        print(f"[WSP Patch] Applied bit-exact sparse patch from {patch_file}")
+    elif args.replay:
+        trace = replay_wsp_trace(env, args.replay, verbose=True)
+    else:
+        trace = run_gemini_wsp_session(
+            env,
+            gemini_model=args.gemini_model,
+            thinking_level=args.thinking_level,
+            max_turns=args.max_turns,
+            verbose=True,
+        )
     gate = env.run_blind_holdout_gate(env.selected_snapshot)
 
     print("\n" + "=" * 78)
@@ -1605,12 +1864,21 @@ def main(argv=None):
         gate["blind_holdout"]["net"] == 0 and gate["all_val"]["net"] > 0
     )
     if passed_gate or args.always_export:
-        out_dir = env.export_run(export_id, env.selected_snapshot, gate, trace)
+        out_dir = env.export_run(
+            export_id,
+            env.selected_snapshot,
+            gate,
+            trace,
+            gemini_model=args.gemini_model,
+            thinking_level=args.thinking_level,
+        )
         print(f"\n[Exported WSP Run] -> {out_dir}")
-        print(f"  Full Eval + per_query.csv: python run.py --mode evaluate --run {export_id} --object-zoom")
+        print(f"  Offline Code Replay (0 API): python scripts/wsp_gemini_agent.py --replay {out_dir}")
+        print(f"  Offline Bit-Exact Patch:     python scripts/wsp_gemini_agent.py --apply-patch {out_dir}")
+        print(f"  Full Eval + per_query.csv:   python run.py --mode evaluate --run {export_id} --object-zoom")
         if args.source_run:
-            print(f"  Paired Bootstrap CI:       python scripts/compare_runs.py {export_id} {args.source_run}")
-        print(f"  Kaggle Submission CSV:     python run.py --mode submit --run {export_id} --object-zoom")
+            print(f"  Paired Bootstrap CI:         python scripts/compare_runs.py {export_id} {args.source_run}")
+        print(f"  Kaggle Submission CSV:       python run.py --mode submit --run {export_id} --object-zoom")
     else:
         print(
             "\n[Holdout Gate] Edit did not improve Blind Holdout (`net <= 0`); checkpoint not exported "
