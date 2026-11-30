@@ -252,6 +252,7 @@ BASE = {
     "zoom_pct_low": 5.0,               # lower percentile of coarse points (ignores outliers)
     "zoom_pct_high": 95.0,             # upper percentile of coarse points
     "zoom_stage1_frozen_lora": False,  # True = bypass LoRA in Stage 1 (pure pretrained DINOv2 finds tbox)
+    "zoom_stage1_run": None,           # optional separate run ID used for Stage-1 coarse tbox localization
     "zoom_train_prob": 0.0,            # >0 crops training pairs around source_xy / target_points with jitter
     "zoom_train_margin_range": [0.15, 0.45],  # random relative margin for training object crops
     "zoom_train_shift_frac": 0.08,     # random center shift (fraction of box span) for training object crops
@@ -374,7 +375,7 @@ UNIFIED_LORA_LARGE = {
 UNIFIED_LORA_LARGE_ZOOM_SPECIALIST = {
     **UNIFIED_LORA_LARGE,
     "lora_train_layernorm": False,
-    "zoom_stage1_frozen_lora": True,
+    "zoom_stage1_frozen_lora": False,
     "zoom_train_prob": 1.0,
     "zoom_train_margin_range": [0.15, 0.45],
     "zoom_train_shift_frac": 0.08,
