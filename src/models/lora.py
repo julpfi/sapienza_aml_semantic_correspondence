@@ -1,5 +1,6 @@
 """LoRA (low-rank adaptation) of the attention query/value linears of the last DINOv2 blocks."""
 
+from contextlib import contextmanager
 import math
 
 import torch
@@ -15,6 +16,7 @@ class LoRALinear(nn.Module):
         self.base = base
         self.rank = rank
         self.scale = alpha / rank
+        self.enabled = True
         self.dropout = nn.Dropout(dropout)
         w = base.weight
         self.lora_A = nn.Parameter(torch.empty(rank, base.in_features, device=w.device, dtype=w.dtype))
@@ -24,7 +26,23 @@ class LoRALinear(nn.Module):
             p.requires_grad_(False)
 
     def forward(self, x):
+        if not self.enabled:
+            return self.base(x)
         return self.base(x) + self.scale * F.linear(F.linear(self.dropout(x), self.lora_A), self.lora_B)
+
+
+@contextmanager
+def disable_lora(model):
+    """Temporarily bypass all LoRA updates so the model runs with frozen pretrained weights only."""
+    layers = [m for m in model.modules() if isinstance(m, LoRALinear)]
+    prev = [m.enabled for m in layers]
+    for m in layers:
+        m.enabled = False
+    try:
+        yield
+    finally:
+        for m, state in zip(layers, prev):
+            m.enabled = state
 
 
 def lora_parameters(model):

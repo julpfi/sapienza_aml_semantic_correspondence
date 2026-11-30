@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from data.datasets import load_pair_source_xy
 from data.transforms import to_original
+from src.models.lora import disable_lora
 from src.models.matching import cell_centers, choose_source, compute_similarity_map, locate, predict_from_features
 
 
@@ -73,28 +74,43 @@ def _sample_stage1_into_crop(sim1, tbox, trg_wh, crop_hw, size):
 
 @torch.no_grad()
 def _stage1_pair(model, sample, cfg, cache):
-    """Run (or reuse) Stage 1 full-image features and flip decision for a pair."""
-    src_feats = model.image_features(sample["src_img"], cache=cache, key=sample["src_image"])
-    trg_feats = model.image_features(sample["trg_img"], cache=cache, key=sample["trg_image"])
-    src_feats, trg_raw = model.pair_features(src_feats, trg_feats)
-    src_flip, trg_flip = None, trg_raw
-    if cfg["flip_test"]:
-        src_flip_base = model.image_features(sample["src_img"], flip=True, cache=cache, key=sample["src_image"])
-        src_flip, trg_flip = model.pair_features(src_flip_base, trg_feats)
-    src_chosen, flipped = choose_source(src_feats, src_flip, trg_raw)
-    trg_chosen = trg_flip if flipped else trg_raw
-    return src_chosen, trg_chosen, flipped
+    """Run (or reuse) Stage 1 full-image features and flip decision for a pair.
+
+    When cfg["zoom_stage1_frozen_lora"] is True, LoRA updates are temporarily bypassed so Stage 1
+    uses the pure pretrained backbone to predict coarse target boxes without colliding in `cache`.
+    """
+    frozen_s1 = bool(cfg.get("zoom_stage1_frozen_lora", False))
+    src_key = ("s1_frozen", sample["src_image"]) if frozen_s1 else sample["src_image"]
+    trg_key = ("s1_frozen", sample["trg_image"]) if frozen_s1 else sample["trg_image"]
+
+    def _run():
+        src_feats = model.image_features(sample["src_img"], cache=cache, key=src_key)
+        trg_feats = model.image_features(sample["trg_img"], cache=cache, key=trg_key)
+        src_feats, trg_raw = model.pair_features(src_feats, trg_feats)
+        src_flip, trg_flip = None, trg_raw
+        if cfg["flip_test"]:
+            src_flip_base = model.image_features(sample["src_img"], flip=True, cache=cache, key=src_key)
+            src_flip, trg_flip = model.pair_features(src_flip_base, trg_feats)
+        src_chosen, flipped = choose_source(src_feats, src_flip, trg_raw)
+        trg_chosen = trg_flip if flipped else trg_raw
+        return src_chosen, trg_chosen, flipped
+
+    if frozen_s1:
+        with disable_lora(model):
+            return _run()
+    return _run()
 
 
 @torch.no_grad()
 def predict_with_zoom(model, sample, cfg, cache=None):
     """Two-stage object-centric zoom prediction for one query sample.
     Returns (pred_xy [2] in original target pixels, used_flip)."""
+    frozen_s1 = bool(cfg.get("zoom_stage1_frozen_lora", False))
     src_chosen, trg_chosen, flipped = _stage1_pair(model, sample, cfg, cache)
     src_wh, trg_wh = sample["src_img"].size, sample["trg_img"].size
     size = int(cfg["image_size"])
     pair_key = ("zoom_pair", str(sample["pair_id"]), sample["src_image"], sample["trg_image"],
-                size, bool(flipped))
+                size, bool(flipped), frozen_s1)
 
     cached = cache.get(pair_key) if cache is not None else None
     if cached is not None:
@@ -103,20 +119,23 @@ def predict_with_zoom(model, sample, cfg, cache=None):
         ctx_xy = load_pair_source_xy(cfg, sample["pair_id"], fallback_xy=sample["src_xy"][None])
         coarse_ctx = predict_from_features(src_chosen, trg_chosen, ctx_xy, src_wh, trg_wh, cfg, flipped)
         max_area = float(cfg.get("zoom_max_area", 1.0))
+        s_lo, s_hi = (0.0, 100.0) if frozen_s1 else (cfg["zoom_pct_low"], cfg["zoom_pct_high"])
         s_crop, sbox = bbox_crop(sample["src_img"], ctx_xy, cfg["zoom_margin"], cfg["zoom_min_frac"],
-                                 cfg["zoom_pct_low"], cfg["zoom_pct_high"], max_area=max_area)
+                                 s_lo, s_hi, max_area=max_area)
         t_crop, tbox = bbox_crop(sample["trg_img"], coarse_ctx, cfg["zoom_margin"], cfg["zoom_min_frac"],
                                  cfg["zoom_pct_low"], cfg["zoom_pct_high"], max_area=max_area)
         full_src = sbox == (0, 0, src_wh[0], src_wh[1])
         full_trg = tbox == (0, 0, trg_wh[0], trg_wh[1])
-        if full_src and full_trg:
+        # If Stage 1 used frozen pretrained weights, Stage 2 must always run with LoRA enabled (never reuse frozen S1).
+        reuse_s1 = not frozen_s1
+        if reuse_s1 and full_src and full_trg:
             fs2, ft2 = src_chosen, trg_chosen
         else:
-            fs2 = src_chosen if full_src else model.image_features(
-                s_crop, flip=flipped, cache=cache, key=("zoom_src", str(sample["pair_id"]), sbox, size))
-            ft2 = trg_chosen if full_trg else model.image_features(
-                t_crop, cache=cache, key=("zoom_trg", str(sample["pair_id"]), tbox, size))
-            if not (full_src and full_trg):
+            fs2 = (src_chosen if (reuse_s1 and full_src) else model.image_features(
+                s_crop, flip=flipped, cache=cache, key=("zoom_src", str(sample["pair_id"]), sbox, size)))
+            ft2 = (trg_chosen if (reuse_s1 and full_trg) else model.image_features(
+                t_crop, cache=cache, key=("zoom_trg", str(sample["pair_id"]), tbox, size)))
+            if not (reuse_s1 and full_src and full_trg):
                 fs2, ft2 = model.pair_features(fs2, ft2)
         if cache is not None:
             cache.put(pair_key, (sbox, tbox, fs2, ft2, ctx_xy))
