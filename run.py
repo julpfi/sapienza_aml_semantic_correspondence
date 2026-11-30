@@ -40,10 +40,6 @@ def parse_args(argv=None):
                         help="Override cfg['flip_test'] for evaluate/submit")
     parser.add_argument("--object-zoom", action=argparse.BooleanOptionalAction, default=None,
                         help="Override cfg['object_zoom'] for evaluate/submit")
-    parser.add_argument("--zoom-stage1-frozen-lora", action=argparse.BooleanOptionalAction, default=None,
-                        help="Override cfg['zoom_stage1_frozen_lora'] (bypass LoRA in Stage 1)")
-    parser.add_argument("--stage1-run", metavar="RUN_ID", default=None,
-                        help="evaluate/submit: use this run's model for Stage-1 zoom tbox localization")
     parser.add_argument("--cross-transform", action=argparse.BooleanOptionalAction, default=None,
                         help="Override cfg['cross_transform'] for new runs")
     parser.add_argument("--fusion", default=None, help="Override cfg['fusion'] for new runs")
@@ -68,8 +64,6 @@ def parse_args(argv=None):
         parser.error("--run is for evaluate/submit; continue training with --resume.")
     if args.ensemble and args.mode == "train":
         parser.error("--ensemble is only for evaluate/submit.")
-    if args.stage1_run and args.mode == "train":
-        parser.error("--stage1-run is only for evaluate/submit.")
     return args
 
 
@@ -78,8 +72,7 @@ def _apply_cli_overrides(cfg, args):
     old_sd_grid = int(cfg.get("sd_out_grid", 46))
     for attr, key in (("image_size", "image_size"), ("soft_window", "soft_window"),
                       ("soft_temperature", "soft_temperature"), ("flip_test", "flip_test"),
-                      ("object_zoom", "object_zoom"), ("zoom_stage1_frozen_lora", "zoom_stage1_frozen_lora"),
-                      ("stage1_run", "zoom_stage1_run"), ("csls_weight", "csls_weight"),
+                      ("object_zoom", "object_zoom"), ("csls_weight", "csls_weight"),
                       ("epochs", "epochs"), ("train_on_val", "train_on_val")):
         val = getattr(args, attr)
         if val is not None:
@@ -201,17 +194,6 @@ def main(argv=None):
 
     if args.run and not args.ensemble:
         model = load_trained_weights(cfg, model, run_dir)
-    if cfg.get("zoom_stage1_run") and not args.ensemble:
-        from src.utils.run import run_dir_for
-
-        s1_id = cfg["zoom_stage1_run"]
-        s1_cfg = load_run_config(s1_id, cfg["output_dir"])
-        if args.image_size is not None:
-            s1_cfg["image_size"] = int(args.image_size)
-        s1_model = load_trained_weights(s1_cfg, build_model(s1_cfg, device), run_dir_for(cfg, s1_id)).eval()
-        model.stage1_model = s1_model
-        model.stage1_cfg = s1_cfg
-        print(f"Using Stage-1 zoom model from {s1_id} -> Stage-2 from {run_id}")
 
     if args.mode == "evaluate":
         from src.diagnostics import log_evaluation
@@ -225,7 +207,7 @@ def main(argv=None):
         summary, meter = evaluate(cfg, model, run_dir, with_loss=not args.ensemble, cache=cache)
         print(meter.per_group().to_string(index=False))
         print(meter.error_types().to_string())
-        sweep = None if (args.ensemble or cfg.get("zoom_stage1_run")) else run_sweep(cfg, model, device, cache=cache)
+        sweep = None if args.ensemble else run_sweep(cfg, model, device, cache=cache)
         if sweep is not None:
             sweep.to_csv(run_dir / "sweep.csv", index=False)
             print(describe(sweep, cfg))

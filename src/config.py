@@ -251,11 +251,6 @@ BASE = {
     "zoom_stage1_weight": 0.0,         # blend weight of Stage-1 full-image similarity into Stage-2 crop
     "zoom_pct_low": 5.0,               # lower percentile of coarse points (ignores outliers)
     "zoom_pct_high": 95.0,             # upper percentile of coarse points
-    "zoom_stage1_frozen_lora": False,  # True = bypass LoRA in Stage 1 (pure pretrained DINOv2 finds tbox)
-    "zoom_stage1_run": None,           # optional separate run ID used for Stage-1 coarse tbox localization
-    "zoom_train_prob": 0.0,            # >0 crops training pairs around source_xy / target_points with jitter
-    "zoom_train_margin_range": [0.15, 0.45],  # random relative margin for training object crops
-    "zoom_train_shift_frac": 0.08,     # random center shift (fraction of box span) for training object crops
 
     # --- Augmentation (train only; source and target images are augmented separately) ---
     "flip_augment": True,              # Lang ft_pair_flip_aug (both images, keeps left/right consistent)
@@ -367,18 +362,6 @@ UNIFIED_LORA_LARGE = {
     "model_revision": "47b73eefe95e8d44ec3623f8890bd894b6ea2d6c",
     "lora_blocks": 6,
     "lr_lora": 8e-5,
-}
-
-# Stage-2 Zoom-Specialist LoRA:
-# Stage 1 bypasses LoRA (100% pure pretrained DINOv2-Large finds tbox on the full image),
-# while the 0.91M LoRA trains 100% on jittered zoomed object crops for sharp Stage-2 part matching.
-UNIFIED_LORA_LARGE_ZOOM_SPECIALIST = {
-    **UNIFIED_LORA_LARGE,
-    "lora_train_layernorm": False,
-    "zoom_stage1_frozen_lora": False,
-    "zoom_train_prob": 1.0,
-    "zoom_train_margin_range": [0.15, 0.45],
-    "zoom_train_shift_frac": 0.08,
 }
 
 # D-009 (sd branch, 0.69 LB): UNIFIED_LORA_LARGE + frozen SD 2.1 multi-block [0, 1, 2] adapter fusion.
@@ -518,7 +501,6 @@ CLEANDIFT_FROZEN = {
 PRESETS = {
     "unified_lora": UNIFIED_LORA,
     "unified_lora_large": UNIFIED_LORA_LARGE,
-    "unified_lora_large_zoom_specialist": UNIFIED_LORA_LARGE_ZOOM_SPECIALIST,
     "unified_lora_large_sd": UNIFIED_LORA_LARGE_SD,
     "unified_lora_large_sd_mix": UNIFIED_LORA_LARGE_SD_MIX,
     "unified_lora_large_sd_slim": UNIFIED_LORA_LARGE_SD_SLIM,
