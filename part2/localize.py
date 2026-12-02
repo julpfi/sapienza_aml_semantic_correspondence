@@ -383,7 +383,9 @@ class _SamRefiner:
         self.device = device
         self.model_id = model_id
         self.is_sam2 = False
-        self.dtype = torch.float16 if device == "cuda" else torch.float32
+        # Keep SAM 2 / SAM 1 in float32 (~0.8 GB VRAM): Hiera / SAM 2 mask decoder can
+        # produce dotted checkerboard artifacts under float16 on T4 GPUs.
+        self.dtype = torch.float32
 
         if "sam2" in model_id.lower() and hasattr(transformers, "Sam2Model"):
             try:
@@ -425,9 +427,9 @@ class _SamRefiner:
                     inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
                 outputs = self.model(**inputs, multimask_output=True)
                 masks = self.processor.post_process_masks(
-                    outputs.pred_masks.cpu(),
+                    outputs.pred_masks.float().cpu(),
                     inputs["original_sizes"],
-                )[0][0]  # [3, H, W]
+                )[0][0]  # [3, H, W] (bool or logits)
             else:
                 inputs = self.processor(
                     images=rgb,
@@ -441,12 +443,16 @@ class _SamRefiner:
                     inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
                 outputs = self.model(**inputs, multimask_output=True)
                 masks = self.processor.image_processor.post_process_masks(
-                    outputs.pred_masks.cpu(),
+                    outputs.pred_masks.float().cpu(),
                     inputs["original_sizes"].cpu(),
                     inputs["reshaped_input_sizes"].cpu(),
-                )[0][0]  # [3, H, W]
+                )[0][0]  # [3, H, W] (bool or logits)
 
-        return [(masks[k].numpy() > 0.5) for k in range(masks.shape[0])]
+        out = []
+        for k in range(masks.shape[0]):
+            mk = masks[k].numpy()
+            out.append(mk.astype(bool) if mk.dtype == np.bool_ else (mk > 0.0))
+        return out
 
 
 # ---------------------------------------------------------------------------
