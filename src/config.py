@@ -21,6 +21,7 @@ DRIVE_ROOT = Path("/content/drive/MyDrive/aml_semantic_correspondence")
 RUNTIME_PATHS = {
     "local": {
         "data_dir": REPO_ROOT / "data" / "raw",
+        "data_dir_part2": REPO_ROOT / "aml-challenge-2026-27-part-2",
         "output_dir": REPO_ROOT / "outputs",
         "weights_dir": REPO_ROOT / "weights",
         "features_dir": REPO_ROOT / "data" / "features",
@@ -29,6 +30,7 @@ RUNTIME_PATHS = {
     "colab": {
         # Data is re-downloaded to the fast local disk each session; runs and weights go to Drive.
         "data_dir": Path("/content/data/raw"),
+        "data_dir_part2": Path("/content/data/part2"),
         "output_dir": DRIVE_ROOT / "outputs",
         "weights_dir": DRIVE_ROOT / "weights",
         "features_dir": DRIVE_ROOT / "features",
@@ -37,6 +39,7 @@ RUNTIME_PATHS = {
     "kaggle": {
         # Attach the competition data and a dataset holding weights/<model folder>.
         "data_dir": Path("/kaggle/input/competitions/aml-challenge-2026-27"),
+        "data_dir_part2": Path("/kaggle/input/competitions/aml-challenge-2026-27-part-2"),
         "output_dir": Path("/kaggle/working/outputs"),
         "weights_dir": Path("/kaggle/input/dinov2-weights"),
         "features_dir": Path("/kaggle/working/features"),
@@ -48,6 +51,7 @@ RUNTIME_PATHS = {
 # Environment variables that override the paths above.
 PATH_ENV_VARS = {
     "data_dir": "SC_DATA_DIR",
+    "data_dir_part2": "SC_DATA_DIR_PART2",
     "output_dir": "SC_OUTPUT_DIR",
     "weights_dir": "SC_WEIGHTS_DIR",
     "features_dir": "SC_FEATURES_DIR",
@@ -71,7 +75,9 @@ BASE = {
     # --- Runtime and paths (None = resolved for the runtime, see RUNTIME_PATHS) ---
     "runtime": "auto",                 # "auto" | "local" | "colab" | "kaggle"
     "competition": "aml-challenge-2026-27",
+    "competition_part2": "aml-challenge-2026-27-part-2",
     "data_dir": None,                  # folder with train.csv, test.csv, images/
+    "data_dir_part2": None,            # folder with train/example_*, test/example_*
     "output_dir": None,                # run folders: <output_dir>/<run_id>/
     "weights_dir": None,               # local Hugging Face snapshots: <weights_dir>/<model folder>
     "features_dir": None,              # on-disk cache of frozen backbone features

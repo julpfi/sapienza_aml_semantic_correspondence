@@ -93,6 +93,7 @@ def mount_drive():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--branch", default="v1")
+    parser.add_argument("--part", type=int, choices=[1, 2], default=1)
     parser.add_argument("--preset", default=None)
     parser.add_argument("--no-pull", action="store_true")
     parser.add_argument("--no-install", action="store_true")
@@ -111,8 +112,8 @@ def main(argv=None):
     if not args.no_drive:
         mount_drive()
     if not args.no_data:
-        run([sys.executable, "scripts/kaggle_io.py", "download"])
-    if not args.no_weights:
+        run([sys.executable, "scripts/kaggle_io.py", "download", "--part", str(args.part)])
+    if not args.no_weights and args.part == 1:
         dl_cmd = [sys.executable, "scripts/download_weights.py"]
         if args.preset and args.preset != "none":
             dl_cmd += ["--preset", args.preset]
