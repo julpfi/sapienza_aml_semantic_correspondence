@@ -178,11 +178,11 @@ def filter_prob_components(
             continue
         if ms_cc <= 1:
             # Single-component MS: only keep an extra component if it is also very strong
-            if c["peak"] >= max(0.45, 0.78 * best_peak) and len(kept) < 2:
+            if c["peak"] >= max(0.50, 0.72 * best_peak) and len(kept) < 3:
                 kept.append(c["mask"])
         else:
             # Multi-component MS (e.g. 2 eyes / 2 wheels / 2 lapels): keep up to ms_cc + 1 strong parts
-            if c["peak"] >= 0.38 * best_peak and len(kept) < ms_cc + 1:
+            if c["peak"] >= 0.32 * best_peak and len(kept) < ms_cc + 2:
                 kept.append(c["mask"])
 
     union_mask = np.zeros_like(ms_bool, dtype=bool)
@@ -314,7 +314,7 @@ class _DinoFeatureExtractor:
 
         src_ref = str(local_dir) if local_dir is not None else model_id
         self.dtype = torch.float16 if device == "cuda" else torch.float32
-        self.model = AutoModel.from_pretrained(src_ref, torch_dtype=self.dtype).to(device).eval()
+        self.model = AutoModel.from_pretrained(src_ref, dtype=self.dtype).to(device).eval()
         cfg = self.model.config
         self.patch_size = int(cfg.patch_size)
         self.num_prefix = 1 + int(getattr(cfg, "num_register_tokens", 0) or 0)
@@ -383,14 +383,13 @@ class _SamRefiner:
         self.device = device
         self.model_id = model_id
         self.is_sam2 = False
-        # Keep SAM 2 / SAM 1 in float32 (~0.8 GB VRAM): Hiera / SAM 2 mask decoder can
-        # produce dotted checkerboard artifacts under float16 on T4 GPUs.
+        # Keep SAM 2 / SAM 1 in float32 (~0.8 GB VRAM) for clean, stable masks on T4/L4.
         self.dtype = torch.float32
 
         if "sam2" in model_id.lower() and hasattr(transformers, "Sam2Model"):
             try:
                 self.processor = transformers.Sam2Processor.from_pretrained(model_id)
-                self.model = transformers.Sam2Model.from_pretrained(model_id, torch_dtype=self.dtype).to(device).eval()
+                self.model = transformers.Sam2Model.from_pretrained(model_id, dtype=self.dtype).to(device).eval()
                 self.is_sam2 = True
                 return
             except Exception as exc:
@@ -399,60 +398,70 @@ class _SamRefiner:
                 self.model_id = model_id
 
         self.processor = transformers.SamProcessor.from_pretrained(model_id)
-        self.model = transformers.SamModel.from_pretrained(model_id, torch_dtype=self.dtype).to(device).eval()
+        self.model = transformers.SamModel.from_pretrained(model_id, dtype=self.dtype).to(device).eval()
         self.is_sam2 = False
 
-    def predict_multimask(
+    def _run_prompt(
         self,
         image: Image.Image,
-        points: List[List[float]],
-        labels: List[int],
-        bbox: List[float],
-    ) -> List[np.ndarray]:
-        """Run SAM with points + bbox and return the 3 candidate boolean masks [H, W]."""
+        point: Optional[List[float]] = None,
+        bbox: Optional[List[float]] = None,
+    ) -> List[Tuple[np.ndarray, float]]:
+        """Run one clean SAM call (either 1 peak point OR 1 tight box) -> [(mask_bool, iou_score), ...]."""
         import torch
 
         rgb = image.convert("RGB")
+        kw: Dict[str, object] = {"images": rgb, "return_tensors": "pt"}
+        if self.is_sam2:
+            if point is not None:
+                kw["input_points"] = [[[point]]]
+                kw["input_labels"] = [[[1]]]
+            if bbox is not None:
+                kw["input_boxes"] = [[bbox]]
+        else:
+            if point is not None:
+                kw["input_points"] = [[point]]
+                kw["input_labels"] = [[1]]
+            if bbox is not None:
+                kw["input_boxes"] = [[bbox]]
+
         with torch.no_grad():
+            inputs = self.processor(**kw)
+            inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+            if "pixel_values" in inputs:
+                inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
+            outputs = self.model(**inputs, multimask_output=True)
             if self.is_sam2:
-                inputs = self.processor(
-                    images=rgb,
-                    input_points=[[points]],
-                    input_labels=[[labels]],
-                    input_boxes=[[bbox]],
-                    return_tensors="pt",
-                )
-                inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
-                if "pixel_values" in inputs:
-                    inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
-                outputs = self.model(**inputs, multimask_output=True)
                 masks = self.processor.post_process_masks(
                     outputs.pred_masks.float().cpu(),
                     inputs["original_sizes"],
-                )[0][0]  # [3, H, W] (bool or logits)
+                )[0][0]  # [3, H, W]
             else:
-                inputs = self.processor(
-                    images=rgb,
-                    input_points=[points],
-                    input_labels=[labels],
-                    input_boxes=[[bbox]],
-                    return_tensors="pt",
-                )
-                inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
-                if "pixel_values" in inputs:
-                    inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
-                outputs = self.model(**inputs, multimask_output=True)
                 masks = self.processor.image_processor.post_process_masks(
                     outputs.pred_masks.float().cpu(),
                     inputs["original_sizes"].cpu(),
                     inputs["reshaped_input_sizes"].cpu(),
-                )[0][0]  # [3, H, W] (bool or logits)
+                )[0][0]  # [3, H, W]
+            scores = outputs.iou_scores.float().cpu().reshape(-1).tolist()
 
-        out = []
+        out: List[Tuple[np.ndarray, float]] = []
         for k in range(masks.shape[0]):
             mk = masks[k].numpy()
-            out.append(mk.astype(bool) if mk.dtype == np.bool_ else (mk > 0.0))
+            mask_bool = mk.astype(bool) if mk.dtype == np.bool_ else (mk > 0.0)
+            sc = float(scores[k]) if k < len(scores) else 0.5
+            out.append((mask_bool, sc))
         return out
+
+    def predict_candidates(
+        self,
+        image: Image.Image,
+        peak_point: List[float],
+        bbox: List[float],
+    ) -> List[Tuple[np.ndarray, float]]:
+        """Generate 6 clean unconflicting masks: 3 from 1 peak point + 3 from tight bbox."""
+        cands = self._run_prompt(image, point=peak_point)
+        cands.extend(self._run_prompt(image, bbox=bbox))
+        return cands
 
 
 # ---------------------------------------------------------------------------
@@ -504,29 +513,45 @@ class Part2Localizer:
     ) -> Tuple[np.ndarray, bool]:
         if self.sam is None:
             return comp_mask, False
-        points, labels, bbox = sample_sam_prompts(comp_mask, prob_map, full_raw_mask)
-        cands = self.sam.predict_multimask(T, points, labels, bbox)
+        # Clean single strongest peak point inside component + tight padded bbox
+        comp_probs = np.where(comp_mask, prob_map, -1.0)
+        py, px = np.unravel_index(int(np.argmax(comp_probs)), comp_probs.shape)
+        peak_pt = [float(px), float(py)]
+        ys, xs = np.nonzero(comp_mask)
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        pad_x = max(4, int(round(0.10 * (x1 - x0 + 1))))
+        pad_y = max(4, int(round(0.10 * (y1 - y0 + 1))))
+        bbox = [
+            float(max(0, x0 - pad_x)),
+            float(max(0, y0 - pad_y)),
+            float(min(IMAGE_SIZE - 1, x1 + pad_x)),
+            float(min(IMAGE_SIZE - 1, y1 + pad_y)),
+        ]
 
-        # Evaluate each SAM granularity mask against the local DINOv2 probability map
+        cands = self.sam.predict_candidates(T, peak_pt, bbox)
+
         # Restrict prob_map outside other components so multi-component probs don't confuse one part
         other_comps = full_raw_mask & ~comp_mask
         local_prob = np.where(other_comps, 0.0, prob_map)
+        raw_dice = soft_dice(comp_mask, local_prob)
 
         best_mask = comp_mask
         best_score = -1e9
         best_dice = 0.0
-        for cand in cands:
+        for cand, sam_iou in cands:
             if not cand.any():
                 continue
             dice = soft_dice(cand, local_prob)
             area_pen = abs(math.log((float(cand.sum()) + 10.0) / (expected_comp_area + 10.0)))
-            score = dice - self.area_prior_weight * area_pen
+            score = dice + 0.05 * float(sam_iou) - self.area_prior_weight * area_pen
             if score > best_score:
                 best_score = score
                 best_dice = dice
                 best_mask = cand
 
-        if best_dice < self.min_sam_dice:
+        # Safety guard: only accept SAM mask if it stays well-aligned with the DINOv2 probability map
+        if best_dice < max(self.min_sam_dice, 0.85 * raw_dice):
             return comp_mask, False
         return best_mask, True
 
