@@ -412,6 +412,7 @@ class _MaskedFlowEditor:
         edit_size: int = 512,
         device: str = "cuda",
         use_cpu_offload: bool = True,
+        prompt_pairs: Optional[Sequence[Tuple[str, str]]] = None,
     ):
         import torch
 
@@ -422,25 +423,143 @@ class _MaskedFlowEditor:
         self.dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else (
             torch.float16 if device == "cuda" else torch.float32
         )
+        self._embed_cache: Dict[Tuple[str, str], Dict[str, object]] = {}
 
-        print(f"[edit/flow] Loading Flow Matching model: {model_id} (dtype={self.dtype}, offload={use_cpu_offload})")
+        if prompt_pairs:
+            self._precompute_prompt_embeds(prompt_pairs)
+            self._load_denoiser_only(use_cpu_offload=use_cpu_offload)
+        else:
+            self._load_full_pipeline(use_cpu_offload=use_cpu_offload)
+
+    def _precompute_prompt_embeds(self, prompt_pairs: Sequence[Tuple[str, str]]):
+        """Encode all (src_prompt, edit_prompt) in full bf16/fp16, then unload text encoders completely."""
+        import torch
+
+        unique_pairs = list(dict.fromkeys(prompt_pairs))
+        print(
+            f"[edit/flow] Step 2.1: Loading full-precision ({self.dtype}) text encoders for {len(unique_pairs)} prompt pairs...",
+            flush=True,
+        )
         if self.is_flux:
             from diffusers import FluxPipeline
 
-            self.pipe = FluxPipeline.from_pretrained(model_id, torch_dtype=self.dtype)
+            te_pipe = FluxPipeline.from_pretrained(
+                self.model_id, transformer=None, vae=None, torch_dtype=self.dtype
+            )
         else:
             from diffusers import StableDiffusion3Pipeline
 
-            self.pipe = StableDiffusion3Pipeline.from_pretrained(model_id, torch_dtype=self.dtype)
+            te_pipe = StableDiffusion3Pipeline.from_pretrained(
+                self.model_id, transformer=None, vae=None, torch_dtype=self.dtype
+            )
 
-        if device == "cuda":
+        if self.device == "cuda":
+            te_pipe.to(self.device)
+
+        with torch.no_grad():
+            for src_p, ed_p in unique_pairs:
+                if self.is_flux:
+                    src_pe, src_pool, txt_ids = te_pipe.encode_prompt(
+                        prompt=src_p, prompt_2=src_p, device=self.device
+                    )
+                    tar_pe, tar_pool, _ = te_pipe.encode_prompt(
+                        prompt=ed_p, prompt_2=ed_p, device=self.device
+                    )
+                    self._embed_cache[(src_p, ed_p)] = {
+                        "src_pe": src_pe.cpu(),
+                        "src_pool": src_pool.cpu(),
+                        "tar_pe": tar_pe.cpu(),
+                        "tar_pool": tar_pool.cpu(),
+                        "txt_ids": txt_ids.cpu(),
+                    }
+                else:
+                    src_pe, src_neg_pe, src_pool, src_neg_pool = te_pipe.encode_prompt(
+                        prompt=src_p,
+                        prompt_2=src_p,
+                        prompt_3=src_p,
+                        negative_prompt="",
+                        negative_prompt_2="",
+                        negative_prompt_3="",
+                        do_classifier_free_guidance=True,
+                        device=self.device,
+                    )
+                    tar_pe, tar_neg_pe, tar_pool, tar_neg_pool = te_pipe.encode_prompt(
+                        prompt=ed_p,
+                        prompt_2=ed_p,
+                        prompt_3=ed_p,
+                        negative_prompt="",
+                        negative_prompt_2="",
+                        negative_prompt_3="",
+                        do_classifier_free_guidance=True,
+                        device=self.device,
+                    )
+                    self._embed_cache[(src_p, ed_p)] = {
+                        "src_pe_cfg": torch.cat([src_neg_pe, src_pe], dim=0).cpu(),
+                        "src_pool_cfg": torch.cat([src_neg_pool, src_pool], dim=0).cpu(),
+                        "tar_pe_cfg": torch.cat([tar_neg_pe, tar_pe], dim=0).cpu(),
+                        "tar_pool_cfg": torch.cat([tar_neg_pool, tar_pool], dim=0).cpu(),
+                    }
+
+        del te_pipe
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print("[edit/flow] Prompt embeddings cached in RAM; text encoders unloaded!", flush=True)
+
+    def _load_denoiser_only(self, use_cpu_offload: bool = True):
+        """Load only MMDiT + VAE + scheduler in full bf16/fp16 (~5.2 GB VRAM for SD3.5-medium)."""
+        print(f"[edit/flow] Step 2.2: Loading full-precision MMDiT + VAE ({self.model_id})...", flush=True)
+        if self.is_flux:
+            from diffusers import FluxPipeline
+
+            self.pipe = FluxPipeline.from_pretrained(
+                self.model_id,
+                text_encoder=None,
+                text_encoder_2=None,
+                tokenizer=None,
+                tokenizer_2=None,
+                torch_dtype=self.dtype,
+            )
+            if self.device == "cuda":
+                if use_cpu_offload:
+                    self.pipe.enable_model_cpu_offload()
+                else:
+                    self.pipe.to(self.device)
+        else:
+            from diffusers import StableDiffusion3Pipeline
+
+            self.pipe = StableDiffusion3Pipeline.from_pretrained(
+                self.model_id,
+                text_encoder=None,
+                text_encoder_2=None,
+                text_encoder_3=None,
+                tokenizer=None,
+                tokenizer_2=None,
+                tokenizer_3=None,
+                torch_dtype=self.dtype,
+            )
+            if self.device == "cuda":
+                self.pipe.to(self.device)
+        print("[edit/flow] Flow model ready (100% full precision, zero quantization)!", flush=True)
+
+    def _load_full_pipeline(self, use_cpu_offload: bool = True):
+        print(f"[edit/flow] Loading Flow Matching model: {self.model_id} (dtype={self.dtype})", flush=True)
+        if self.is_flux:
+            from diffusers import FluxPipeline
+
+            self.pipe = FluxPipeline.from_pretrained(self.model_id, torch_dtype=self.dtype)
+        else:
+            from diffusers import StableDiffusion3Pipeline
+
+            self.pipe = StableDiffusion3Pipeline.from_pretrained(self.model_id, torch_dtype=self.dtype)
+        if self.device == "cuda":
             if use_cpu_offload:
-                # Keeps peak VRAM ~10-12 GB on both T4 (16 GB) and L4 (24 GB)
                 self.pipe.enable_model_cpu_offload()
             else:
-                self.pipe.to(device)
+                self.pipe.to(self.device)
         else:
             self.pipe.to("cpu")
+        print("[edit/flow] Flow model ready!", flush=True)
 
     def _encode_image(self, img: Image.Image):
         import torch
@@ -499,31 +618,37 @@ class _MaskedFlowEditor:
         m = self._latent_mask(MT_pred, h_lat, w_lat, dilate_px=4)
 
         with torch.no_grad():
-            src_pe, src_neg_pe, src_pool, src_neg_pool = pipe.encode_prompt(
-                prompt=src_prompt,
-                prompt_2=src_prompt,
-                prompt_3=src_prompt,
-                negative_prompt="",
-                negative_prompt_2="",
-                negative_prompt_3="",
-                do_classifier_free_guidance=True,
-                device=self.device,
-            )
-            tar_pe, tar_neg_pe, tar_pool, tar_neg_pool = pipe.encode_prompt(
-                prompt=edit_prompt,
-                prompt_2=edit_prompt,
-                prompt_3=edit_prompt,
-                negative_prompt="",
-                negative_prompt_2="",
-                negative_prompt_3="",
-                do_classifier_free_guidance=True,
-                device=self.device,
-            )
-
-            src_pe_cfg = torch.cat([src_neg_pe, src_pe], dim=0).to(self.device, dtype=self.dtype)
-            src_pool_cfg = torch.cat([src_neg_pool, src_pool], dim=0).to(self.device, dtype=self.dtype)
-            tar_pe_cfg = torch.cat([tar_neg_pe, tar_pe], dim=0).to(self.device, dtype=self.dtype)
-            tar_pool_cfg = torch.cat([tar_neg_pool, tar_pool], dim=0).to(self.device, dtype=self.dtype)
+            cached = self._embed_cache.get((src_prompt, edit_prompt))
+            if cached is not None:
+                src_pe_cfg = cached["src_pe_cfg"].to(self.device, dtype=self.dtype)
+                src_pool_cfg = cached["src_pool_cfg"].to(self.device, dtype=self.dtype)
+                tar_pe_cfg = cached["tar_pe_cfg"].to(self.device, dtype=self.dtype)
+                tar_pool_cfg = cached["tar_pool_cfg"].to(self.device, dtype=self.dtype)
+            else:
+                src_pe, src_neg_pe, src_pool, src_neg_pool = pipe.encode_prompt(
+                    prompt=src_prompt,
+                    prompt_2=src_prompt,
+                    prompt_3=src_prompt,
+                    negative_prompt="",
+                    negative_prompt_2="",
+                    negative_prompt_3="",
+                    do_classifier_free_guidance=True,
+                    device=self.device,
+                )
+                tar_pe, tar_neg_pe, tar_pool, tar_neg_pool = pipe.encode_prompt(
+                    prompt=edit_prompt,
+                    prompt_2=edit_prompt,
+                    prompt_3=edit_prompt,
+                    negative_prompt="",
+                    negative_prompt_2="",
+                    negative_prompt_3="",
+                    do_classifier_free_guidance=True,
+                    device=self.device,
+                )
+                src_pe_cfg = torch.cat([src_neg_pe, src_pe], dim=0).to(self.device, dtype=self.dtype)
+                src_pool_cfg = torch.cat([src_neg_pool, src_pool], dim=0).to(self.device, dtype=self.dtype)
+                tar_pe_cfg = torch.cat([tar_neg_pe, tar_pe], dim=0).to(self.device, dtype=self.dtype)
+                tar_pool_cfg = torch.cat([tar_neg_pool, tar_pool], dim=0).to(self.device, dtype=self.dtype)
 
             pipe.scheduler.set_timesteps(num_steps, device=self.device)
             timesteps = pipe.scheduler.timesteps  # [num_steps], descending from ~1000 to ~0
@@ -594,12 +719,20 @@ class _MaskedFlowEditor:
         m = self._latent_mask(MT_pred, h_lat, w_lat, dilate_px=4)
 
         with torch.no_grad():
-            src_pe, src_pool, txt_ids = pipe.encode_prompt(
-                prompt=src_prompt, prompt_2=src_prompt, device=self.device
-            )
-            tar_pe, tar_pool, _ = pipe.encode_prompt(
-                prompt=edit_prompt, prompt_2=edit_prompt, device=self.device
-            )
+            cached = self._embed_cache.get((src_prompt, edit_prompt))
+            if cached is not None:
+                src_pe = cached["src_pe"].to(self.device, dtype=self.dtype)
+                src_pool = cached["src_pool"].to(self.device, dtype=self.dtype)
+                tar_pe = cached["tar_pe"].to(self.device, dtype=self.dtype)
+                tar_pool = cached["tar_pool"].to(self.device, dtype=self.dtype)
+                txt_ids = cached["txt_ids"].to(self.device, dtype=self.dtype)
+            else:
+                src_pe, src_pool, txt_ids = pipe.encode_prompt(
+                    prompt=src_prompt, prompt_2=src_prompt, device=self.device
+                )
+                tar_pe, tar_pool, _ = pipe.encode_prompt(
+                    prompt=edit_prompt, prompt_2=edit_prompt, device=self.device
+                )
             img_ids = pipe._prepare_latent_image_ids(bsz, h_lat // 2, w_lat // 2, self.device, self.dtype)
 
             pipe.scheduler.set_timesteps(num_steps, device=self.device)
@@ -804,12 +937,20 @@ def run_edit_pass(
     if limit > 0:
         examples = examples[:limit]
 
+    prompt_pairs = []
+    for ex_id, _ in examples:
+        pinfo = prompts.get(ex_id, {})
+        sp = str(pinfo.get("src_prompt", "A photograph of a scene."))
+        ep = str(pinfo.get("edit_prompt", sp))
+        prompt_pairs.append((sp, ep))
+
     evaluator = Part2Evaluator(device=dev)
     editor = _MaskedFlowEditor(
         model_id=flow_model,
         edit_size=edit_size,
         device=dev,
         use_cpu_offload=use_cpu_offload,
+        prompt_pairs=prompt_pairs,
     )
 
     t0 = time.time()
@@ -895,10 +1036,13 @@ def run_edit_pass(
             )
         rows.append(row)
 
-        if idx % 5 == 0 or idx == len(examples):
+        if idx % 2 == 0 or idx == len(examples):
             elapsed = time.time() - t0
             extra = f" | score={row['score']:.3f} (L={row['L']:.2f} E={row['E']:.2f} B={row['B']:.2f})" if "score" in row else ""
-            print(f"[edit {idx}/{len(examples)}] {ex_id} -> {chosen_name} (pred_E={best_pred_e:.3f}){extra} [{elapsed/idx:.1f}s/img]")
+            print(
+                f"[edit {idx}/{len(examples)}] {ex_id} -> {chosen_name} (pred_E={best_pred_e:.3f}){extra} [{elapsed/idx:.1f}s/img]",
+                flush=True,
+            )
 
     summary: Dict[str, object] = {
         "split": split,
