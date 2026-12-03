@@ -202,56 +202,45 @@ def _tight_crop_square(img: Image.Image, mask: np.ndarray, pad_frac: float = 0.6
     return img.convert("RGB").crop((left, top, left + side, top + side)).resize((256, 256), Image.Resampling.BICUBIC)
 
 
-def make_vlm_panel(
+def _masked_context_crop(
+    img: Image.Image,
+    mask: np.ndarray,
+    pad_frac: float = 0.5,
+    min_side: int = 80,
+    dim_outside: float = 0.35,
+) -> Image.Image:
+    """Square context crop around mask, gently dimming pixels outside mask (no colored outlines)."""
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+    m = np.asarray(mask, dtype=bool)
+    if m.any() and dim_outside < 1.0:
+        arr = np.where(m[..., None], arr, arr * dim_outside + 128.0 * (1.0 - dim_outside))
+    vis = Image.fromarray(np.clip(arr, 0, 255).round().astype(np.uint8), mode="RGB")
+    return _tight_crop_square(vis, m, pad_frac=pad_frac, min_side=min_side)
+
+
+def make_vlm_inputs(
     S: Image.Image,
     Sp: Image.Image,
     MS: np.ndarray,
     T: Image.Image,
     MT_pred: np.ndarray,
-) -> Image.Image:
-    """Build an annotated 3-column panel [S (red MS) | S' (red MS) | T (cyan MT)] for VLM inference.
-
-    If MS is tiny (<3% of image), appends a second zoomed row around MS and MT so tiny parts
-    (e.g. an owl's beak or a cat's eye) are unmistakably legible to the VLM.
+) -> List[Image.Image]:
+    """Build 4 clean images for Qwen2.5-VL without colored outlines that confuse captioning:
+    [0] BEFORE crop of S around MS
+    [1] AFTER  crop of S' around MS
+    [2] Full clean Target image T
+    [3] Target region crop of T around MT_pred
     """
-    s_ov = _draw_mask_outline(S, MS, (255, 50, 50))
-    sp_ov = _draw_mask_outline(Sp, MS, (255, 50, 50))
-    t_ov = _draw_mask_outline(T, MT_pred, (0, 230, 255))
-
-    pad = 8
-    header = 22
-    w = 3 * IMAGE_SIZE + 4 * pad
-    add_zoom = float(np.asarray(MS, dtype=bool).mean()) < 0.03
-    n_rows = 2 if add_zoom else 1
-    h = n_rows * (IMAGE_SIZE + header) + (n_rows + 1) * pad
-
-    canvas = Image.new("RGB", (w, h), (245, 245, 245))
-    draw = ImageDraw.Draw(canvas)
-
-    labels_r0 = ["1. Source S (red mask)", "2. Edited Source S'", "3. Target T (cyan mask)"]
-    for col, (im, lbl) in enumerate(zip((s_ov, sp_ov, t_ov), labels_r0)):
-        x = pad + col * (IMAGE_SIZE + pad)
-        draw.text((x + 4, pad + 3), lbl, fill=(20, 20, 20))
-        canvas.paste(im, (x, pad + header))
-
-    if add_zoom:
-        y_top = 2 * pad + header + IMAGE_SIZE
-        z_s = _tight_crop_square(s_ov, MS)
-        z_sp = _tight_crop_square(sp_ov, MS)
-        z_t = _tight_crop_square(t_ov, MT_pred)
-        labels_r1 = ["Zoom: Source S", "Zoom: Edited S'", "Zoom: Target T"]
-        for col, (im, lbl) in enumerate(zip((z_s, z_sp, z_t), labels_r1)):
-            x = pad + col * (IMAGE_SIZE + pad)
-            draw.text((x + 4, y_top + 3), lbl, fill=(20, 20, 20))
-            canvas.paste(im, (x, y_top + header))
-
-    return canvas
+    s_crop = _masked_context_crop(S, MS, pad_frac=0.45, min_side=88, dim_outside=0.40)
+    sp_crop = _masked_context_crop(Sp, MS, pad_frac=0.45, min_side=88, dim_outside=0.40)
+    t_full = T.convert("RGB")
+    t_crop = _masked_context_crop(T, MT_pred, pad_frac=0.45, min_side=88, dim_outside=0.40)
+    return [s_crop, sp_crop, t_full, t_crop]
 
 
 def parse_vlm_json(text: str) -> Dict[str, str]:
-    """Robustly extract {src_prompt, edit_prompt, edit_type} from VLM output."""
+    """Robustly extract {observed_change, src_prompt, edit_prompt, edit_type} from VLM output."""
     cleaned = text.strip()
-    # Strip markdown code fences if present
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
 
@@ -259,46 +248,56 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
     if match:
         try:
             obj = json.loads(match.group(0))
+            obs = str(obj.get("observed_change", "")).strip()
             src_p = str(obj.get("src_prompt", "")).strip()
             ed_p = str(obj.get("edit_prompt", "")).strip()
             etype = str(obj.get("edit_type", "other")).strip().lower()
             if etype not in {"color", "removal", "replace", "style", "none", "other"}:
                 etype = "other"
             if src_p and ed_p:
-                return {"src_prompt": src_p, "edit_prompt": ed_p, "edit_type": etype}
+                return {
+                    "observed_change": obs,
+                    "src_prompt": src_p,
+                    "edit_prompt": ed_p,
+                    "edit_type": etype,
+                }
         except json.JSONDecodeError:
             pass
 
-    # Fallback line parser
     src_m = re.search(r"src_prompt[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     ed_m = re.search(r"edit_prompt[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     src_p = src_m.group(1).strip() if src_m else "A photograph of a scene."
     ed_p = ed_m.group(1).strip() if ed_m else "A modified photograph of the scene."
-    return {"src_prompt": src_p, "edit_prompt": ed_p, "edit_type": "other"}
+    return {"observed_change": "", "src_prompt": src_p, "edit_prompt": ed_p, "edit_type": "other"}
 
 
 # ---------------------------------------------------------------------------
 # Pass 1: VLM Edit Prompt Describer
 # ---------------------------------------------------------------------------
 
-VLM_SYSTEM_INSTRUCTION = """You are an expert visual edit analyst for image-to-image editing.
-You are shown 3 images side by side (and an optional zoomed bottom row for small parts):
-- Image 1 (Source S): original source image with a red outline around the edited part.
-- Image 2 (Edited Source S'): the SAME source image after a specific edit inside the red outline.
-- Image 3 (Target T): a new target image with a cyan outline around the corresponding part to edit.
+VLM_SYSTEM_INSTRUCTION = """You are writing text prompts for an image-editing diffusion model.
+You are given 4 images:
+- Image 1 (BEFORE): zoomed view of a source object part before an edit.
+- Image 2 (AFTER): zoomed view of the EXACT SAME part after the edit.
+- Image 3 (TARGET): a full target photo we want to edit.
+- Image 4 (TARGET PART): zoomed view of the corresponding part in Image 3 that we will edit.
 
-Your job:
-1. Identify the exact visual change from Image 1 (S) to Image 2 (S') inside the red outline
-   (e.g., color change, object removal / filled with background, species/object replacement, material/style change).
-2. Write TWO short, concrete English descriptions of Image 3 (Target T):
-   - "src_prompt": describes Image 3 BEFORE the edit, explicitly naming the part inside the cyan outline.
-   - "edit_prompt": the EXACT SAME sentence as "src_prompt", changing ONLY the part inside the cyan outline
-     so that it reflects the exact same modification demonstrated from Image 1 to Image 2.
-     (For object removal, describe the cyan region as empty background matching the surroundings, e.g. empty wooden bench / grass / sky.)
-3. Classify "edit_type" as one of: "color", "removal", "replace", "style", "none".
+Task:
+1. Compare Image 1 vs Image 2 and state in "observed_change" what visually changed in the bright un-dimmed region (e.g., color changed to bright blue, dog was removed revealing the wooden bench, bird became a green cartoon parrot, checkered pattern added).
+2. Write "src_prompt": a natural, concrete photo caption of Image 3 AS IT CURRENTLY LOOKS, explicitly mentioning the part shown in Image 4 and its current color/appearance.
+3. Write "edit_prompt": the EXACT SAME sentence as "src_prompt", changing ONLY the words describing the part in Image 4 so that the exact same edit from Image 1->2 is applied to Image 3.
+   - For object removal, replace that object with the surrounding background (e.g. "an empty wooden bench", "empty grass", "plain sky").
+   - NEVER mention words like "source", "target", "outline", "mask", "highlight", "dimmed", "edited", or "image 1/2/3/4".
+   - "edit_prompt" MUST differ from "src_prompt" unless Image 1 and Image 2 are truly identical.
+4. Set "edit_type" to one of: "color", "removal", "replace", "style", "none".
 
-Respond ONLY with valid JSON:
-{"src_prompt": "...", "edit_prompt": "...", "edit_type": "..."}"""
+Example 1 (color edit):
+{"observed_change": "the owl's beak changed from yellow-black to bright blue", "src_prompt": "A close-up photo of a barn owl perched on a mossy branch with a pale tan beak", "edit_prompt": "A close-up photo of a barn owl perched on a mossy branch with a bright blue beak", "edit_type": "color"}
+
+Example 2 (removal edit):
+{"observed_change": "the small white dog sitting on the park bench was removed, leaving empty green bench slats", "src_prompt": "A smiling older man sitting on a wooden park bench holding a golden retriever dog", "edit_prompt": "A smiling older man sitting alone on an empty wooden park bench with no dog", "edit_type": "removal"}
+
+Respond ONLY with valid JSON."""
 
 
 class _VlmEditDescriber:
@@ -353,12 +352,19 @@ class _VlmEditDescriber:
     ) -> Dict[str, str]:
         import torch
 
-        panel = make_vlm_panel(S, Sp, MS, T, MT_pred)
+        imgs = make_vlm_inputs(S, Sp, MS, T, MT_pred)
         messages = [
             {
                 "role": "user",
                 "content": [
-                    {"type": "image", "image": panel},
+                    {"type": "text", "text": "Image 1 (BEFORE):"},
+                    {"type": "image", "image": imgs[0]},
+                    {"type": "text", "text": "Image 2 (AFTER):"},
+                    {"type": "image", "image": imgs[1]},
+                    {"type": "text", "text": "Image 3 (TARGET):"},
+                    {"type": "image", "image": imgs[2]},
+                    {"type": "text", "text": "Image 4 (TARGET PART):"},
+                    {"type": "image", "image": imgs[3]},
                     {"type": "text", "text": VLM_SYSTEM_INSTRUCTION},
                 ],
             }
@@ -366,13 +372,13 @@ class _VlmEditDescriber:
         prompt_text = self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
-        inputs = self.processor(text=[prompt_text], images=[panel], return_tensors="pt")
+        inputs = self.processor(text=[prompt_text], images=imgs, return_tensors="pt")
         inputs = {k: v.to(self.model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
         with torch.no_grad():
             out_ids = self.model.generate(
                 **inputs,
-                max_new_tokens=180,
+                max_new_tokens=240,
                 do_sample=False,
             )
         gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
@@ -656,10 +662,11 @@ class _MaskedFlowEditor:
 
             gen = torch.Generator(device=self.device).manual_seed(int(seed))
             z_fe = z0_src.clone()
+            # Use step-index fraction (n_max) so SD3.5's shift=3.0 schedule runs full active steps
+            i_start = max(0, min(num_steps - 1, int(round((1.0 - float(t_max)) * num_steps))))
 
-            for i in range(num_steps):
-                t_val = float(sigmas[i].item())
-                if t_val > t_max or t_val <= t_min:
+            for i in range(i_start, num_steps):
+                if float(sigmas[i].item()) <= t_min:
                     continue
                 dt = sigmas[i + 1] - sigmas[i]  # negative
                 t_step = timesteps[i].expand(2)
@@ -742,10 +749,10 @@ class _MaskedFlowEditor:
             z_fe = z0_src.clone()
             g_src = torch.full((bsz,), float(src_guidance), device=self.device, dtype=self.dtype)
             g_tar = torch.full((bsz,), float(tar_guidance), device=self.device, dtype=self.dtype)
+            i_start = max(0, min(num_steps - 1, int(round((1.0 - float(t_max)) * num_steps))))
 
-            for i in range(num_steps):
-                t_val = float(sigmas[i].item())
-                if t_val > t_max or t_val <= t_min:
+            for i in range(i_start, num_steps):
+                if float(sigmas[i].item()) <= t_min:
                     continue
                 dt = sigmas[i + 1] - sigmas[i]
                 t_in = sigmas[i].expand(bsz)
@@ -788,23 +795,51 @@ class _MaskedFlowEditor:
 
         return self._decode_latent(z_fe)
 
+    @staticmethod
+    def _small_mask_crop_box(mask_bool: np.ndarray, max_area_frac: float = 0.12) -> Optional[Tuple[int, int, int, int]]:
+        """If mask is small (<12% of image), return a square context crop (x0, y0, x1, y1) for high-res FlowEdit."""
+        m = np.asarray(mask_bool, dtype=bool)
+        if not m.any() or float(m.mean()) >= max_area_frac:
+            return None
+        ys, xs = np.nonzero(m)
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        side = max(112, int(round(max(bw, bh) * 2.6)))
+        if side >= int(0.85 * IMAGE_SIZE):
+            return None
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        left = max(0, min(IMAGE_SIZE - side, cx - side // 2))
+        top = max(0, min(IMAGE_SIZE - side, cy - side // 2))
+        return left, top, left + side, top + side
+
     def edit(
         self,
         T: Image.Image,
         MT_pred: np.ndarray,
         src_prompt: str,
         edit_prompt: str,
-        num_steps: int = 24,
+        num_steps: int = 32,
         t_max: float = 0.78,
         src_guidance: Optional[float] = None,
         tar_guidance: Optional[float] = None,
         n_avg: int = 1,
         seed: int = 42,
     ) -> Image.Image:
+        # Zoom-crop small parts so tiny masks (e.g. 0.4% beak/eye) get 512x512 latent resolution!
+        crop_box = self._small_mask_crop_box(MT_pred)
+        if crop_box is not None:
+            x0, y0, x1, y1 = crop_box
+            work_img = T.convert("RGB").crop(crop_box)
+            work_mask = np.asarray(MT_pred, dtype=bool)[y0:y1, x0:x1]
+        else:
+            work_img = T
+            work_mask = MT_pred
+
         if self.is_flux:
-            return self._run_flux(
-                T,
-                MT_pred,
+            raw_out = self._run_flux(
+                work_img,
+                work_mask,
                 src_prompt,
                 edit_prompt,
                 num_steps=num_steps,
@@ -814,18 +849,27 @@ class _MaskedFlowEditor:
                 n_avg=n_avg,
                 seed=seed,
             )
-        return self._run_sd3(
-            T,
-            MT_pred,
-            src_prompt,
-            edit_prompt,
-            num_steps=num_steps,
-            t_max=t_max,
-            src_guidance=3.5 if src_guidance is None else src_guidance,
-            tar_guidance=10.5 if tar_guidance is None else tar_guidance,
-            n_avg=n_avg,
-            seed=seed,
-        )
+        else:
+            raw_out = self._run_sd3(
+                work_img,
+                work_mask,
+                src_prompt,
+                edit_prompt,
+                num_steps=num_steps,
+                t_max=t_max,
+                src_guidance=3.5 if src_guidance is None else src_guidance,
+                tar_guidance=13.5 if tar_guidance is None else tar_guidance,
+                n_avg=n_avg,
+                seed=seed,
+            )
+
+        if crop_box is not None:
+            x0, y0, x1, y1 = crop_box
+            full = T.convert("RGB").copy()
+            patch = raw_out.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
+            full.paste(patch, (x0, y0))
+            return full
+        return raw_out
 
 
 # ---------------------------------------------------------------------------
@@ -856,6 +900,7 @@ def run_prompt_pass(
     vlm_model: str = DEFAULT_VLM_MODEL,
     limit: int = 0,
     device: Optional[str] = None,
+    force: bool = False,
 ) -> Dict[str, Dict[str, object]]:
     """Pass 1: Infer matched (src_prompt, edit_prompt, edit_type) for all examples (resumable)."""
     import torch
@@ -866,7 +911,7 @@ def run_prompt_pass(
     p_path.parent.mkdir(parents=True, exist_ok=True)
 
     prompts: Dict[str, Dict[str, object]] = {}
-    if p_path.is_file():
+    if p_path.is_file() and not force:
         prompts = json.loads(p_path.read_text())
 
     examples = list_examples(data_dir, split=split)
@@ -1085,8 +1130,9 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
     parser.add_argument("--edit-size", type=int, default=512)
-    parser.add_argument("--num-steps", type=int, default=24)
-    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit start noise levels for Best-of-K")
+    parser.add_argument("--num-steps", type=int, default=32)
+    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit active step fraction (n_max/N) for Best-of-K")
+    parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
     parser.add_argument("--no-lab", action="store_true", help="Disable fast Lab color-transfer candidate")
     parser.add_argument("--no-anomaly-guard", action="store_true")
@@ -1106,6 +1152,7 @@ def main(argv: Optional[Sequence[str]] = None):
             prompts_path=prompts_path,
             vlm_model=args.vlm_model,
             limit=args.limit,
+            force=args.force_prompts,
         )
 
     if args.stage in ("all", "edit"):
