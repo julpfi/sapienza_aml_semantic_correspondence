@@ -426,7 +426,10 @@ class _MaskedFlowEditor:
         self.edit_size = int(edit_size)
         self.device = device
         self.is_flux = "flux" in model_id.lower()
-        self.dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else (
+        # Only use bfloat16 on Ampere/Ada/Hopper (SM >= 8.0, e.g. L4/A100).
+        # T4 (SM 7.5) has NO native bf16 Tensor Cores and runs emulated bf16 ~15x slower!
+        major = torch.cuda.get_device_capability(0)[0] if device == "cuda" else 0
+        self.dtype = torch.bfloat16 if major >= 8 else (
             torch.float16 if device == "cuda" else torch.float32
         )
         self._embed_cache: Dict[Tuple[str, str], Dict[str, object]] = {}
