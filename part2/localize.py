@@ -287,17 +287,31 @@ class _DinoFeatureExtractor:
         self.model = None
 
         if part1_run:
-            # Load Part 1 trained checkpoint (DINOv2-Large LoRA) cleanly if requested
+            # Load Part 1 trained checkpoint (DINOv2-Large LoRA / fusion / head) cleanly
             from src.config import get_config
-            from src.models.factory import build_model
-            from src.utils.io import load_checkpoint
+            from src.models import build_model
+            from src.utils.checkpoint import checkpoint_path, load_checkpoint, load_model_weights
 
             cfg = get_config()
             run_dir = Path(cfg["output_dir"]) / part1_run
-            run_cfg = json.loads((run_dir / "config.json").read_text())
+            run_cfg = dict(cfg)
+            run_cfg_path = run_dir / "config.json"
+            if run_cfg_path.is_file():
+                run_cfg.update(json.loads(run_cfg_path.read_text()))
+            # Keep current environment paths (Colab/local) even if config.json came from another machine
+            for k in ("data_dir", "output_dir", "weights_dir", "data_dir_part2"):
+                if k in cfg:
+                    run_cfg[k] = cfg[k]
             run_cfg["image_size"] = self.image_size
-            self.part1_model = build_model(run_cfg).to(device).eval()
-            load_checkpoint(run_dir / "checkpoints" / "best.pt", self.part1_model, device=device)
+
+            self.part1_model = build_model(run_cfg, device=device).eval()
+            ckpt_file = checkpoint_path(run_dir, "best.pt")
+            ckpt = load_checkpoint(ckpt_file, map_location=device)
+            if ckpt is None:
+                raise FileNotFoundError(f"Part 1 checkpoint not found: {ckpt_file}")
+            weights = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+            load_model_weights(self.part1_model, weights)
+            print(f"[localize] Loaded Part 1 checkpoint: {ckpt_file}")
             self.dtype = torch.float16 if device == "cuda" else torch.float32
             return
 
@@ -349,9 +363,11 @@ class _DinoFeatureExtractor:
         x = self._preprocess([S, T])
         with torch.no_grad():
             if self.part1_model is not None:
-                f = self.part1_model.extract_features(x.float())  # [2, C, H_p, W_p]
-                f = F.normalize(f.float(), dim=1).permute(0, 2, 3, 1).cpu().numpy()
-                return f[0], f[1]
+                f = self.part1_model(x.float())  # [2, C, H_p, W_p]
+                fs, ft = self.part1_model.pair_features(f[0], f[1])
+                fs = F.normalize(fs.float(), dim=0).permute(1, 2, 0).cpu().numpy()
+                ft = F.normalize(ft.float(), dim=0).permute(1, 2, 0).cpu().numpy()
+                return fs, ft
 
             out = self.model(pixel_values=x, output_hidden_states=True)
             hs = out.hidden_states  # tuple: embeddings + each block output
