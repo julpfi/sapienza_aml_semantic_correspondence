@@ -53,8 +53,8 @@ from part2.metric import (
 DEFAULT_VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
 FALLBACK_VLM_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 DEFAULT_FLOW_MODEL = "stabilityai/stable-diffusion-3.5-medium"
-CLIP_IMG_MEAN = (0.48145466, 0.4578275, 0.40821073)
-CLIP_IMG_STD = (0.26862954, 0.26130258, 0.27577711)
+DEFAULT_IPADAPTER_BASE = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
+DEFAULT_IPADAPTER_REPO = "h94/IP-Adapter"
 
 
 # ---------------------------------------------------------------------------
@@ -620,14 +620,6 @@ class _MaskedFlowEditor:
         tar_guidance: float = 10.5,
         n_avg: int = 1,
         seed: int = 42,
-        clip_helper: Optional[_ClipGuidanceHelper] = None,
-        clip_guidance: float = 0.0,
-        T_full_01=None,
-        MT_full: Optional[np.ndarray] = None,
-        delta_s_t=None,
-        e_t_orig=None,
-        crop_box: Optional[Tuple[int, int, int, int]] = None,
-        polish_strength: float = 0.35,
     ) -> Image.Image:
         import torch
 
@@ -677,16 +669,6 @@ class _MaskedFlowEditor:
             z_fe = z0_src.clone()
             # Use step-index fraction (n_max) so SD3.5's shift=3.0 schedule runs full active steps
             i_start = max(0, min(num_steps - 1, int(round((1.0 - float(t_max)) * num_steps))))
-            # Leave the last 8 steps unguided so SD3.5 refines natural textures cleanly
-            cg_end = max(i_start, num_steps - 8)
-            use_cg = (
-                clip_helper is not None
-                and float(clip_guidance) > 0.0
-                and T_full_01 is not None
-                and MT_full is not None
-                and delta_s_t is not None
-                and e_t_orig is not None
-            )
 
             for i in range(i_start, num_steps):
                 if float(sigmas[i].item()) <= t_min:
@@ -724,55 +706,6 @@ class _MaskedFlowEditor:
 
                 # Masked ODE step: outside m, dz/dt = 0 identically
                 z_fe = z_fe + dt * (m * dv_accum)
-
-                # Differentiable CLIP Universal Guidance on clean latent z_fe (every 2nd step for speed)
-                if use_cg and i < cg_end and ((i - i_start) % 2 == 0):
-                    g_clip = clip_helper.latent_grad(
-                        z_fe=z_fe,
-                        z0_src=z0_src,
-                        m_lat=m,
-                        vae=pipe.vae,
-                        T_full_01=T_full_01,
-                        MT_pred=MT_full,
-                        delta_s_t=delta_s_t,
-                        e_t_orig=e_t_orig,
-                        crop_box=crop_box,
-                    )
-                    z_fe = z_fe + float(clip_guidance) * g_clip
-
-            # Pure SD3.5 manifold-projection polish: adds mild noise (polish_strength) to erase
-            # high-frequency CLIP speckles, then denoises strictly on the natural-image manifold!
-            if use_cg and float(polish_strength) > 0.0:
-                pol_steps = 20
-                pipe.scheduler.set_timesteps(pol_steps, device=self.device)
-                pol_ts = pipe.scheduler.timesteps
-                pol_sigmas = pipe.scheduler.sigmas.to(self.device, dtype=self.dtype)
-                # Find first index where sigma <= polish_strength
-                pol_start = 0
-                for idx_s in range(pol_steps):
-                    if float(pol_sigmas[idx_s].item()) <= float(polish_strength):
-                        pol_start = idx_s
-                        break
-                eps_pol = torch.randn(z0_src.shape, generator=gen, device=self.device, dtype=self.dtype)
-                s0 = pol_sigmas[pol_start]
-                z_pol = (1.0 - s0) * z_fe + s0 * eps_pol
-                pol_g = 6.5
-                for j in range(pol_start, pol_steps):
-                    dt_p = pol_sigmas[j + 1] - pol_sigmas[j]
-                    v_both = pipe.transformer(
-                        hidden_states=torch.cat([z_pol, z_pol], dim=0),
-                        timestep=pol_ts[j].expand(2),
-                        encoder_hidden_states=tar_pe_cfg,
-                        pooled_projections=tar_pool_cfg,
-                        return_dict=False,
-                    )[0]
-                    v_u, v_c = v_both.chunk(2)
-                    v_p = v_u + pol_g * (v_c - v_u)
-                    z_pol = z_pol + dt_p * v_p
-                    s_next = pol_sigmas[j + 1]
-                    z_bg = (1.0 - s_next) * z0_src + s_next * eps_pol
-                    z_pol = m * z_pol + (1.0 - m) * z_bg
-                z_fe = z_pol
 
         return self._decode_latent(z_fe)
 
@@ -897,12 +830,6 @@ class _MaskedFlowEditor:
         tar_guidance: Optional[float] = None,
         n_avg: int = 1,
         seed: int = 42,
-        clip_helper: Optional[_ClipGuidanceHelper] = None,
-        clip_guidance: float = 0.0,
-        T_full_01=None,
-        delta_s_t=None,
-        e_t_orig=None,
-        polish_strength: float = 0.35,
     ) -> Image.Image:
         # Zoom-crop small parts so tiny masks (e.g. 0.4% beak/eye) get 512x512 latent resolution!
         crop_box = self._small_mask_crop_box(MT_pred)
@@ -939,14 +866,6 @@ class _MaskedFlowEditor:
                 tar_guidance=13.5 if tar_guidance is None else tar_guidance,
                 n_avg=n_avg,
                 seed=seed,
-                clip_helper=clip_helper,
-                clip_guidance=clip_guidance,
-                T_full_01=T_full_01,
-                MT_full=MT_pred,
-                delta_s_t=delta_s_t,
-                e_t_orig=e_t_orig,
-                crop_box=crop_box,
-                polish_strength=polish_strength,
             )
 
         if crop_box is not None:
@@ -958,137 +877,145 @@ class _MaskedFlowEditor:
         return raw_out
 
 
-def _diff_masked_gray_crop(
-    img_01,
-    mask_bool: np.ndarray,
-    pad: int = 8,
-    out_size: int = 224,
-):
-    """Differentiable PyTorch equivalent of part2.metric.masked_gray_crop -> [1, 3, 224, 224] in [0, 1]."""
-    import torch
-    import torch.nn.functional as F
+# ---------------------------------------------------------------------------
+# Pass 2 (Visual-Conditioned Backend): IP-Adapter-Plus + SDXL-Inpainting
+# ---------------------------------------------------------------------------
 
-    _, _, h_img, w_img = img_01.shape
-    mask = np.asarray(mask_bool, dtype=bool)
-    mask_t = torch.from_numpy(mask).to(img_01.device, dtype=img_01.dtype)[None, None, :, :]
-    gray = torch.full_like(img_01, 128.0 / 255.0)
-    masked = img_01 * mask_t + gray * (1.0 - mask_t)
+class _IpAdapterInpaintEditor:
+    """Artifact-free visual-conditioned diffusion: IP-Adapter-Plus (ViT-H) + SDXL-Inpainting.
 
-    ys, xs = np.nonzero(mask)
-    if len(xs) == 0:
-        crop = masked
-    else:
-        x0 = max(0, int(xs.min()) - pad)
-        x1 = min(w_img, int(xs.max()) + 1 + pad)
-        y0 = max(0, int(ys.min()) - pad)
-        y1 = min(h_img, int(ys.max()) + 1 + pad)
-        crop = masked[:, :, y0:y1, x0:x1]
-        _, _, ch, cw = crop.shape
-        side = max(ch, cw)
-        pad_top = (side - ch) // 2
-        pad_bot = side - ch - pad_top
-        pad_left = (side - cw) // 2
-        pad_right = side - cw - pad_left
-        if pad_top or pad_bot or pad_left or pad_right:
-            crop = F.pad(crop, (pad_left, pad_right, pad_top, pad_bot), mode="constant", value=128.0 / 255.0)
+    Feeds the visual crop of S'[MS] directly into the UNet's cross-attention (zero CLIP
+    gradients -> zero adversarial speckles), transferring exact colors, patterns, and styles.
+    For removals, disables IP-Adapter (scale=0.0) and inpaints clean surrounding background.
+    """
 
-    return F.interpolate(crop, size=(out_size, out_size), mode="bilinear", align_corners=False)
-
-
-class _ClipGuidanceHelper:
-    """Computes differentiable masked CLIP E_i gradient wrt SD3.5 clean latent z_fe."""
-
-    def __init__(self, evaluator: Part2Evaluator, device: str = "cuda"):
-        import torch
-
-        evaluator._ensure_clip()
-        self.clip_model = evaluator._clip_model
-        self.clip_model.requires_grad_(False)
-        self.device = device
-        self.mean = torch.tensor(CLIP_IMG_MEAN, device=device, dtype=torch.float32)[None, :, None, None]
-        self.std = torch.tensor(CLIP_IMG_STD, device=device, dtype=torch.float32)[None, :, None, None]
-
-    def embed_tensor(self, img_01, mask_bool: np.ndarray, jitter_px: int = 0):
-        """Differentiable L2-normalized CLIP ViT-B/32 embedding [1, 512] float32."""
-        import torch
-        import torch.nn.functional as F
-
-        crop = _diff_masked_gray_crop(img_01.float(), mask_bool, pad=8, out_size=224)
-        if jitter_px > 0:
-            dy = int(torch.randint(-jitter_px, jitter_px + 1, (1,)).item())
-            dx = int(torch.randint(-jitter_px, jitter_px + 1, (1,)).item())
-            if dy != 0 or dx != 0:
-                crop = torch.roll(crop, shifts=(dy, dx), dims=(2, 3))
-        px = (crop - self.mean) / self.std
-        feats = self.clip_model.get_image_features(pixel_values=px)
-        if not isinstance(feats, torch.Tensor):
-            feats = feats.pooler_output if hasattr(feats, "pooler_output") else feats[0]
-        return F.normalize(feats.float(), dim=-1)
-
-    def latent_grad(
+    def __init__(
         self,
-        z_fe,
-        z0_src,
-        m_lat,
-        vae,
-        T_full_01,
-        MT_pred: np.ndarray,
-        delta_s_t,
-        e_t_orig,
-        crop_box: Optional[Tuple[int, int, int, int]] = None,
-        reg_weight: float = 0.025,
-        tv_weight: float = 0.35,
+        base_model: str = DEFAULT_IPADAPTER_BASE,
+        ip_repo: str = DEFAULT_IPADAPTER_REPO,
+        edit_size: int = 512,
+        device: str = "cuda",
+        ip_scale: float = 0.70,
     ):
-        """Return RMS-normalized masked gradient of CLIP E_i wrt z_fe with TV + jitter anti-adversarial reg."""
         import torch
-        import torch.nn.functional as F
+        from diffusers import AutoPipelineForInpainting
+        from transformers import CLIPVisionModelWithProjection
 
-        vae.requires_grad_(False)
-        shift = getattr(vae.config, "shift_factor", 0.0) or 0.0
-        scale = getattr(vae.config, "scaling_factor", 1.0) or 1.0
-        ds_norm = delta_s_t.norm(dim=-1).clamp_min(1e-6)
+        self.base_model = base_model
+        self.edit_size = int(edit_size)
+        self.device = device
+        self.ip_scale = float(ip_scale)
+        self.dtype = torch.float16 if device == "cuda" else torch.float32
 
-        with torch.enable_grad():
-            z_in = z_fe.detach().float().requires_grad_(True)
-            z_dec = (z_in.to(dtype=vae.dtype) / scale) + shift
-            dec = vae.decode(z_dec, return_dict=False)[0]
-            dec_01 = ((dec.float() + 1.0) * 0.5).clamp(0.0, 1.0)
-
-            if crop_box is not None:
-                x0, y0, x1, y1 = crop_box
-                patch = F.interpolate(dec_01, size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False)
-                full_01 = T_full_01.clone()
-                full_01[:, :, y0:y1, x0:x1] = patch
-            else:
-                full_01 = F.interpolate(dec_01, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
-
-            # Average over 2 small random shifts (2px jitter) to block pixel-aligned adversarial CLIP noise
-            e_ed = 0.5 * (
-                self.embed_tensor(full_01, MT_pred, jitter_px=2)
-                + self.embed_tensor(full_01, MT_pred, jitter_px=2)
+        print(f"[edit/ipadapter] Loading {base_model} + IP-Adapter-Plus (dtype={self.dtype}, size={self.edit_size})...", flush=True)
+        image_encoder = CLIPVisionModelWithProjection.from_pretrained(
+            ip_repo,
+            subfolder="models/image_encoder",
+            torch_dtype=self.dtype,
+        )
+        try:
+            self.pipe = AutoPipelineForInpainting.from_pretrained(
+                base_model,
+                image_encoder=image_encoder,
+                torch_dtype=self.dtype,
+                variant="fp16",
             )
-            e_ed = F.normalize(e_ed, dim=-1)
-            delta_t = e_ed - e_t_orig
-            dt_norm = delta_t.norm(dim=-1).clamp_min(1e-6)
-            cos_sim = (delta_t * delta_s_t).sum(dim=-1) / (dt_norm * ds_norm)
-            mag_factor = (dt_norm / ds_norm).clamp(max=1.05)
-            obj = (cos_sim * mag_factor).mean()
+        except Exception:
+            self.pipe = AutoPipelineForInpainting.from_pretrained(
+                base_model,
+                image_encoder=image_encoder,
+                torch_dtype=self.dtype,
+            )
 
-            # Image-space Total Variation (TV) inside MT_pred to kill high-frequency rainbow speckles
-            mask_t = torch.from_numpy(np.asarray(MT_pred, dtype=bool)).to(full_01.device, dtype=torch.float32)[None, None]
-            tv_x = ((full_01[:, :, :, 1:] - full_01[:, :, :, :-1]).abs() * mask_t[:, :, :, 1:]).sum()
-            tv_y = ((full_01[:, :, 1:, :] - full_01[:, :, :-1, :]).abs() * mask_t[:, :, 1:, :]).sum()
-            tv = (tv_x + tv_y) / (mask_t.sum().clamp_min(1.0) * 3.0)
+        self.pipe.load_ip_adapter(
+            ip_repo,
+            subfolder="sdxl_models",
+            weight_name="ip-adapter-plus_sdxl_vit-h.safetensors",
+        )
+        self.pipe.set_ip_adapter_scale(self.ip_scale)
+        self.pipe.set_progress_bar_config(disable=True)
+        if device == "cuda":
+            self.pipe.to(device)
+        else:
+            self.pipe.to("cpu")
+        print("[edit/ipadapter] IP-Adapter-Plus + SDXL-Inpainting ready!", flush=True)
 
-            # Mild latent proximity regularizer inside mask to keep z_fe on SD3.5 manifold
-            reg = ((z_in - z0_src.detach().float()) ** 2 * m_lat.float()).mean()
-            loss = obj - tv_weight * tv - reg_weight * reg
-            grad = torch.autograd.grad(loss, z_in)[0]
+    @staticmethod
+    def _reference_crop(Sp: Image.Image, MS: np.ndarray) -> Image.Image:
+        """Tight clean crop of S'[MS] on neutral gray so IP-Adapter sees ONLY the edited part."""
+        arr = np.asarray(Sp.convert("RGB")).copy()
+        m = np.asarray(MS, dtype=bool)
+        if m.any():
+            arr[~m] = 128
+        vis = Image.fromarray(arr, mode="RGB")
+        return _tight_crop_square(vis, m, pad_frac=0.12, min_side=48)
 
-        grad = grad * m_lat.float()
-        active = m_lat.float().sum().clamp_min(1.0) * z_fe.shape[1]
-        rms = (grad.pow(2).sum() / active).sqrt().clamp_min(1e-6)
-        return (grad / rms).to(dtype=z_fe.dtype)
+    def edit(
+        self,
+        T: Image.Image,
+        MT_pred: np.ndarray,
+        Sp: Image.Image,
+        MS: np.ndarray,
+        edit_prompt: str,
+        edit_instruction: str = "",
+        observed_change: str = "",
+        edit_type: str = "other",
+        num_steps: int = 28,
+        t_max: float = 0.85,
+        guidance_scale: float = 7.5,
+        seed: int = 42,
+    ) -> Image.Image:
+        import torch
+
+        crop_box = _MaskedFlowEditor._small_mask_crop_box(MT_pred)
+        if crop_box is not None:
+            x0, y0, x1, y1 = crop_box
+            work_img = T.convert("RGB").crop(crop_box)
+            work_mask = np.asarray(MT_pred, dtype=bool)[y0:y1, x0:x1]
+        else:
+            work_img = T.convert("RGB")
+            work_mask = np.asarray(MT_pred, dtype=bool)
+
+        dil_mask = dilate_mask(work_mask, radius=3)
+        img_in = work_img.resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
+        mask_in = Image.fromarray(dil_mask.astype(np.uint8) * 255, mode="L").resize(
+            (self.edit_size, self.edit_size), Image.Resampling.NEAREST
+        )
+        ref_img = self._reference_crop(Sp, MS)
+
+        is_removal = str(edit_type).lower() == "removal"
+        if is_removal:
+            self.pipe.set_ip_adapter_scale(0.0)
+            prompt = "clean seamless natural background texture matching surroundings, empty, photorealistic"
+            neg_prompt = f"object, subject, foreground, {observed_change}, blurry, artifacts, watermark"
+        else:
+            self.pipe.set_ip_adapter_scale(self.ip_scale)
+            # Short focused prompt (avoids hallucinating whole scene inside small zoomed crops)
+            prompt = str(edit_instruction or observed_change or edit_prompt).strip()
+            neg_prompt = "blurry, distorted, low quality, artifacts, watermark, text"
+
+        strength = max(0.45, min(0.999, float(t_max)))
+        gen = torch.Generator(device=self.device).manual_seed(int(seed))
+        with torch.no_grad():
+            out_img = self.pipe(
+                prompt=prompt,
+                negative_prompt=neg_prompt,
+                image=img_in,
+                mask_image=mask_in,
+                ip_adapter_image=ref_img,
+                strength=strength,
+                guidance_scale=float(guidance_scale),
+                num_inference_steps=int(num_steps),
+                generator=gen,
+            ).images[0]
+
+        if crop_box is not None:
+            x0, y0, x1, y1 = crop_box
+            full = T.convert("RGB").copy()
+            patch = out_img.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
+            full.paste(patch, (x0, y0))
+            return full
+        return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
 
 # ---------------------------------------------------------------------------
@@ -1175,12 +1102,12 @@ def run_edit_pass(
     loc_dir: str | Path,
     out_dir: str | Path,
     prompts_path: str | Path,
+    backend: str = "flowedit",
     flow_model: str = DEFAULT_FLOW_MODEL,
+    ip_scale: float = 0.70,
     edit_size: int = 512,
     num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
-    clip_guidance: float = 0.14,
-    polish_strength: float = 0.35,
     feather_px: float = 1.5,
     min_clip_score: float = 0.02,
     use_lab_candidate: bool = True,
@@ -1191,7 +1118,7 @@ def run_edit_pass(
     only_ids: Optional[Sequence[str]] = None,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: CLIP-Guided Masked FlowEdit + Lab candidate + Best-of-K CLIP-delta reranking."""
+    """Pass 2: Masked FlowEdit or IP-Adapter-Plus + SDXL-Inpainting + Lab candidate + CLIP reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -1211,22 +1138,29 @@ def run_edit_pass(
     if limit > 0:
         examples = examples[:limit]
 
-    prompt_pairs = []
-    for ex_id, _ in examples:
-        pinfo = prompts.get(ex_id, {})
-        sp = str(pinfo.get("src_prompt", "A photograph of a scene."))
-        ep = str(pinfo.get("edit_prompt", sp))
-        prompt_pairs.append((sp, ep))
-
     evaluator = Part2Evaluator(device=dev)
-    clip_helper = _ClipGuidanceHelper(evaluator, device=dev) if float(clip_guidance) > 0.0 else None
-    editor = _MaskedFlowEditor(
-        model_id=flow_model,
-        edit_size=edit_size,
-        device=dev,
-        use_cpu_offload=use_cpu_offload,
-        prompt_pairs=prompt_pairs,
-    )
+    if backend == "ipadapter":
+        editor = _IpAdapterInpaintEditor(
+            edit_size=edit_size,
+            device=dev,
+            ip_scale=ip_scale,
+        )
+        active_model_name = f"{DEFAULT_IPADAPTER_BASE} + {DEFAULT_IPADAPTER_REPO}"
+    else:
+        prompt_pairs = []
+        for ex_id, _ in examples:
+            pinfo = prompts.get(ex_id, {})
+            sp = str(pinfo.get("src_prompt", "A photograph of a scene."))
+            ep = str(pinfo.get("edit_prompt", sp))
+            prompt_pairs.append((sp, ep))
+        editor = _MaskedFlowEditor(
+            model_id=flow_model,
+            edit_size=edit_size,
+            device=dev,
+            use_cpu_offload=use_cpu_offload,
+            prompt_pairs=prompt_pairs,
+        )
+        active_model_name = flow_model
 
     t0 = time.time()
     rows = []
@@ -1256,36 +1190,34 @@ def run_edit_pass(
                     )
                 )
 
-            # Precompute differentiable CLIP targets once per example if clip_guidance > 0
-            T_full_01 = None
-            delta_s_t = None
-            e_t_orig = None
-            if clip_helper is not None:
-                t_np = np.asarray(ex["T"].convert("RGB"), dtype=np.float32) / 255.0
-                T_full_01 = torch.from_numpy(t_np.copy()).permute(2, 0, 1).unsqueeze(0).to(dev)
-                delta_s_t = torch.from_numpy(delta_s.astype(np.float32)).unsqueeze(0).to(dev)
-                with torch.no_grad():
-                    e_t_orig = clip_helper.embed_tensor(T_full_01, mt_pred).detach()
-
             for k_idx, tmax in enumerate(t_max_list):
-                # Run CLIP-guided Masked FlowEdit when enabled, plus unguided fallback if clip_guidance == 0
-                raw_ed = editor.edit(
-                    ex["T"],
-                    mt_pred,
-                    src_prompt=src_prompt,
-                    edit_prompt=edit_prompt,
-                    num_steps=num_steps,
-                    t_max=float(tmax),
-                    seed=seed + 1000 * k_idx + idx,
-                    clip_helper=clip_helper,
-                    clip_guidance=float(clip_guidance),
-                    T_full_01=T_full_01,
-                    delta_s_t=delta_s_t,
-                    e_t_orig=e_t_orig,
-                    polish_strength=float(polish_strength),
-                )
+                if backend == "ipadapter":
+                    raw_ed = editor.edit(
+                        ex["T"],
+                        mt_pred,
+                        Sp=ex["Sp"],
+                        MS=ex["MS"],
+                        edit_prompt=edit_prompt,
+                        edit_instruction=str(pinfo.get("edit_instruction", "")),
+                        observed_change=str(pinfo.get("observed_change", "")),
+                        edit_type=edit_type,
+                        num_steps=num_steps,
+                        t_max=float(tmax),
+                        seed=seed + 1000 * k_idx + idx,
+                    )
+                    tag = f"ipadapter_s{tmax:.2f}"
+                else:
+                    raw_ed = editor.edit(
+                        ex["T"],
+                        mt_pred,
+                        src_prompt=src_prompt,
+                        edit_prompt=edit_prompt,
+                        num_steps=num_steps,
+                        t_max=float(tmax),
+                        seed=seed + 1000 * k_idx + idx,
+                    )
+                    tag = f"flowedit_t{tmax:.2f}"
                 comp_ed = composite_with_background(raw_ed, ex["T"], mt_pred, feather_px=feather_px)
-                tag = f"flowedit_cg_t{tmax:.2f}" if clip_helper is not None else f"flowedit_t{tmax:.2f}"
                 cand_names.append(tag)
                 cand_imgs.append(comp_ed)
 
@@ -1340,8 +1272,8 @@ def run_edit_pass(
 
     summary: Dict[str, object] = {
         "split": split,
-        "flow_model": flow_model,
-        "clip_guidance": float(clip_guidance),
+        "backend": backend,
+        "model": active_model_name,
         "n_examples": len(rows),
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -1377,13 +1309,13 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--loc-dir", required=True, help="Directory with localized <id>/{mask.png,point.json}")
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
+    parser.add_argument("--backend", choices=["flowedit", "ipadapter"], default="flowedit", help="Editing backend for Pass 2")
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
+    parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=32)
-    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit active step fraction (n_max/N) for Best-of-K")
-    parser.add_argument("--clip-guidance", type=float, default=0.14, help="Differentiable CLIP guidance step size on z_fe (0 to disable)")
-    parser.add_argument("--polish-strength", type=float, default=0.35, help="Pure SD3.5 denoising polish sigma to erase CLIP speckles (0 to disable)")
+    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac or IP-Adapter inpaint strength")
     parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
@@ -1416,12 +1348,12 @@ def main(argv: Optional[Sequence[str]] = None):
             loc_dir=args.loc_dir,
             out_dir=args.out_dir,
             prompts_path=prompts_path,
+            backend=args.backend,
             flow_model=args.flow_model,
+            ip_scale=args.ip_scale,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
             t_max_list=args.t_max,
-            clip_guidance=args.clip_guidance,
-            polish_strength=args.polish_strength,
             feather_px=args.feather_px,
             use_lab_candidate=not args.no_lab,
             use_anomaly_guard=not args.no_anomaly_guard,
