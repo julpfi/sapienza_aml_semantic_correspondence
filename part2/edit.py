@@ -627,6 +627,7 @@ class _MaskedFlowEditor:
         delta_s_t=None,
         e_t_orig=None,
         crop_box: Optional[Tuple[int, int, int, int]] = None,
+        polish_strength: float = 0.35,
     ) -> Image.Image:
         import torch
 
@@ -738,6 +739,40 @@ class _MaskedFlowEditor:
                         crop_box=crop_box,
                     )
                     z_fe = z_fe + float(clip_guidance) * g_clip
+
+            # Pure SD3.5 manifold-projection polish: adds mild noise (polish_strength) to erase
+            # high-frequency CLIP speckles, then denoises strictly on the natural-image manifold!
+            if use_cg and float(polish_strength) > 0.0:
+                pol_steps = 20
+                pipe.scheduler.set_timesteps(pol_steps, device=self.device)
+                pol_ts = pipe.scheduler.timesteps
+                pol_sigmas = pipe.scheduler.sigmas.to(self.device, dtype=self.dtype)
+                # Find first index where sigma <= polish_strength
+                pol_start = 0
+                for idx_s in range(pol_steps):
+                    if float(pol_sigmas[idx_s].item()) <= float(polish_strength):
+                        pol_start = idx_s
+                        break
+                eps_pol = torch.randn(z0_src.shape, generator=gen, device=self.device, dtype=self.dtype)
+                s0 = pol_sigmas[pol_start]
+                z_pol = (1.0 - s0) * z_fe + s0 * eps_pol
+                pol_g = 6.5
+                for j in range(pol_start, pol_steps):
+                    dt_p = pol_sigmas[j + 1] - pol_sigmas[j]
+                    v_both = pipe.transformer(
+                        hidden_states=torch.cat([z_pol, z_pol], dim=0),
+                        timestep=pol_ts[j].expand(2),
+                        encoder_hidden_states=tar_pe_cfg,
+                        pooled_projections=tar_pool_cfg,
+                        return_dict=False,
+                    )[0]
+                    v_u, v_c = v_both.chunk(2)
+                    v_p = v_u + pol_g * (v_c - v_u)
+                    z_pol = z_pol + dt_p * v_p
+                    s_next = pol_sigmas[j + 1]
+                    z_bg = (1.0 - s_next) * z0_src + s_next * eps_pol
+                    z_pol = m * z_pol + (1.0 - m) * z_bg
+                z_fe = z_pol
 
         return self._decode_latent(z_fe)
 
@@ -867,6 +902,7 @@ class _MaskedFlowEditor:
         T_full_01=None,
         delta_s_t=None,
         e_t_orig=None,
+        polish_strength: float = 0.35,
     ) -> Image.Image:
         # Zoom-crop small parts so tiny masks (e.g. 0.4% beak/eye) get 512x512 latent resolution!
         crop_box = self._small_mask_crop_box(MT_pred)
@@ -910,6 +946,7 @@ class _MaskedFlowEditor:
                 delta_s_t=delta_s_t,
                 e_t_orig=e_t_orig,
                 crop_box=crop_box,
+                polish_strength=polish_strength,
             )
 
         if crop_box is not None:
@@ -1143,6 +1180,7 @@ def run_edit_pass(
     num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
     clip_guidance: float = 0.14,
+    polish_strength: float = 0.35,
     feather_px: float = 1.5,
     min_clip_score: float = 0.02,
     use_lab_candidate: bool = True,
@@ -1244,6 +1282,7 @@ def run_edit_pass(
                     T_full_01=T_full_01,
                     delta_s_t=delta_s_t,
                     e_t_orig=e_t_orig,
+                    polish_strength=float(polish_strength),
                 )
                 comp_ed = composite_with_background(raw_ed, ex["T"], mt_pred, feather_px=feather_px)
                 tag = f"flowedit_cg_t{tmax:.2f}" if clip_helper is not None else f"flowedit_t{tmax:.2f}"
@@ -1344,6 +1383,7 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--num-steps", type=int, default=32)
     parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit active step fraction (n_max/N) for Best-of-K")
     parser.add_argument("--clip-guidance", type=float, default=0.14, help="Differentiable CLIP guidance step size on z_fe (0 to disable)")
+    parser.add_argument("--polish-strength", type=float, default=0.35, help="Pure SD3.5 denoising polish sigma to erase CLIP speckles (0 to disable)")
     parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
@@ -1381,6 +1421,7 @@ def main(argv: Optional[Sequence[str]] = None):
             num_steps=args.num_steps,
             t_max_list=args.t_max,
             clip_guidance=args.clip_guidance,
+            polish_strength=args.polish_strength,
             feather_px=args.feather_px,
             use_lab_candidate=not args.no_lab,
             use_anomaly_guard=not args.no_anomaly_guard,
