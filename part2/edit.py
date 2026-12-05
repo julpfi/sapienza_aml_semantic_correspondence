@@ -1000,8 +1000,10 @@ def build_kontext_instruction(
 class _FluxKontextEditor:
     """Purpose-built Flow Matching image editor (black-forest-labs/FLUX.1-Kontext-dev).
 
-    Takes clean target image T directly as context tokens (no inversion, no FlowEdit noise)
-    + imperative instruction, then composites strictly inside MT_pred in Pass 2.
+    Two-step memory-safe loader that fits Colab T4 (12.7 GB RAM, 16 GB VRAM) AND L4 (24 GB):
+      1. Pre-encode all instructions with text encoders only, then unload text encoders completely.
+      2. Load ONLY FluxTransformer2DModel (4-bit NF4 ~6.2 GB on T4/L4; full bf16 on >=36 GB GPUs)
+         + VAE (~0.2 GB) directly on GPU (no slow CPU offload, <5 GB CPU RAM, ~7 GB VRAM).
     """
 
     def __init__(
@@ -1010,6 +1012,7 @@ class _FluxKontextEditor:
         edit_size: int = 512,
         device: str = "cuda",
         offload_mode: str = "auto",
+        instructions: Optional[Sequence[str]] = None,
     ):
         import torch
         from diffusers import FluxKontextPipeline
@@ -1021,29 +1024,119 @@ class _FluxKontextEditor:
         self.dtype = torch.bfloat16 if major >= 8 else (
             torch.float16 if device == "cuda" else torch.float32
         )
+        vram_gb = (
+            torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            if device == "cuda"
+            else 0.0
+        )
+        self.use_4bit = (device == "cuda") and (vram_gb < 36.0)
+        self._embed_cache: Dict[str, Tuple[object, object]] = {}
+
+        if instructions:
+            self._precompute_embeddings(instructions)
 
         print(
-            f"[edit/kontext] Loading FLUX Kontext: {model_id} (dtype={self.dtype}, size={self.edit_size}, offload={offload_mode})",
+            f"[edit/kontext] Step 2.2: Loading FLUX Kontext transformer "
+            f"({'4-bit NF4 ~6.2 GB' if self.use_4bit else str(self.dtype)}) + VAE...",
             flush=True,
         )
-        self.pipe = FluxKontextPipeline.from_pretrained(model_id, torch_dtype=self.dtype)
-        self.pipe.set_progress_bar_config(disable=True)
+        if self.use_4bit:
+            from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
+            from diffusers import FluxTransformer2DModel
 
-        if device == "cuda":
-            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            mode = offload_mode
-            if mode == "auto":
-                mode = "none" if vram_gb >= 36.0 else "sequential"
-            if mode == "none":
-                self.pipe.to(device)
-            elif mode == "model":
-                self.pipe.enable_model_cpu_offload()
-            else:
-                # Safe full-precision execution on both T4 (16 GB) and L4 (24 GB)
-                self.pipe.enable_sequential_cpu_offload()
+            nf4_cfg = DiffusersBnBConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=self.dtype,
+            )
+            transformer = FluxTransformer2DModel.from_pretrained(
+                model_id,
+                subfolder="transformer",
+                quantization_config=nf4_cfg,
+                torch_dtype=self.dtype,
+            )
+            self.pipe = FluxKontextPipeline.from_pretrained(
+                model_id,
+                transformer=transformer,
+                text_encoder=None if instructions else None,
+                text_encoder_2=None if instructions else None,
+                tokenizer=None if instructions else None,
+                tokenizer_2=None if instructions else None,
+                torch_dtype=self.dtype,
+            )
+            # Move non-quantized VAE to GPU (transformer is already placed on GPU by bitsandbytes)
+            if self.pipe.vae is not None:
+                self.pipe.vae.to(device)
         else:
-            self.pipe.to("cpu")
-        print("[edit/kontext] FLUX Kontext ready (100% full precision)!", flush=True)
+            self.pipe = FluxKontextPipeline.from_pretrained(
+                model_id,
+                text_encoder=None if instructions else None,
+                text_encoder_2=None if instructions else None,
+                tokenizer=None if instructions else None,
+                tokenizer_2=None if instructions else None,
+                torch_dtype=self.dtype,
+            )
+            if device == "cuda":
+                self.pipe.to(device)
+            else:
+                self.pipe.to("cpu")
+
+        self.pipe.set_progress_bar_config(disable=True)
+        print("[edit/kontext] FLUX Kontext ready!", flush=True)
+
+    def _precompute_embeddings(self, instructions: Sequence[str]):
+        """Pre-encode all Kontext instructions, then completely unload CLIP-L + T5-XXL."""
+        import torch
+        from diffusers import FluxKontextPipeline
+
+        unique_insts = list(dict.fromkeys(instructions))
+        print(
+            f"[edit/kontext] Step 2.1: Encoding {len(unique_insts)} instructions "
+            f"(T5-XXL {'4-bit NF4' if self.use_4bit else str(self.dtype)})...",
+            flush=True,
+        )
+        te_kw: Dict[str, object] = {}
+        if self.use_4bit:
+            from transformers import BitsAndBytesConfig, T5EncoderModel
+
+            t5 = T5EncoderModel.from_pretrained(
+                self.model_id,
+                subfolder="text_encoder_2",
+                quantization_config=BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=self.dtype,
+                    bnb_4bit_use_double_quant=True,
+                ),
+                device_map={"": 0},
+            )
+            te_kw["text_encoder_2"] = t5
+
+        te_pipe = FluxKontextPipeline.from_pretrained(
+            self.model_id,
+            transformer=None,
+            vae=None,
+            torch_dtype=self.dtype,
+            **te_kw,
+        )
+        if self.device == "cuda":
+            if te_pipe.text_encoder is not None:
+                te_pipe.text_encoder.to(self.device)
+            if not self.use_4bit and te_pipe.text_encoder_2 is not None:
+                te_pipe.text_encoder_2.to(self.device)
+
+        with torch.no_grad():
+            for inst in unique_insts:
+                pe, pool, _ = te_pipe.encode_prompt(prompt=inst, prompt_2=inst, device=self.device)
+                self._embed_cache[inst] = (pe.cpu(), pool.cpu())
+
+        del te_pipe
+        if "text_encoder_2" in te_kw:
+            del te_kw["text_encoder_2"]
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print("[edit/kontext] Instructions cached in RAM; text encoders unloaded!", flush=True)
 
     def edit(
         self,
@@ -1060,21 +1153,28 @@ class _FluxKontextEditor:
         import torch
 
         instruction = build_kontext_instruction(observed_change, src_prompt, edit_prompt, edit_type)
-        # If caller passes FlowEdit defaults (<=1.0), map cleanly to Kontext guidance scales
         guidance = float(t_max) if float(t_max) > 1.0 else (2.5 if float(t_max) <= 0.75 else 4.5)
 
         img_in = T.convert("RGB").resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
-        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        gen = torch.Generator(device=self.device).manual_seed(int(seed))
+
+        call_kw: Dict[str, object] = {
+            "image": img_in,
+            "guidance_scale": guidance,
+            "num_inference_steps": int(num_steps),
+            "height": self.edit_size,
+            "width": self.edit_size,
+            "generator": gen,
+        }
+        cached = self._embed_cache.get(instruction)
+        if cached is not None:
+            call_kw["prompt_embeds"] = cached[0].to(self.device, dtype=self.dtype)
+            call_kw["pooled_prompt_embeds"] = cached[1].to(self.device, dtype=self.dtype)
+        else:
+            call_kw["prompt"] = instruction
+
         with torch.no_grad():
-            out_img = self.pipe(
-                image=img_in,
-                prompt=instruction,
-                guidance_scale=guidance,
-                num_inference_steps=int(num_steps),
-                height=self.edit_size,
-                width=self.edit_size,
-                generator=gen,
-            ).images[0]
+            out_img = self.pipe(**call_kw).images[0]
 
         return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
@@ -1199,11 +1299,25 @@ def run_edit_pass(
 
     evaluator = Part2Evaluator(device=dev)
     if backend == "kontext":
+        kontext_insts = []
+        for ex_id, _ in examples:
+            pinfo = prompts.get(ex_id, {})
+            sp = str(pinfo.get("src_prompt", "A photograph of a scene."))
+            ep = str(pinfo.get("edit_prompt", sp))
+            kontext_insts.append(
+                build_kontext_instruction(
+                    str(pinfo.get("observed_change", "")),
+                    sp,
+                    ep,
+                    str(pinfo.get("edit_type", "other")),
+                )
+            )
         editor = _FluxKontextEditor(
             model_id=kontext_model,
             edit_size=edit_size,
             device=dev,
             offload_mode=kontext_offload,
+            instructions=kontext_insts,
         )
         active_model_name = kontext_model
         cand_prefix = "kontext_g"
