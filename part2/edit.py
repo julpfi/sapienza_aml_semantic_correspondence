@@ -1301,6 +1301,123 @@ def run_edit_pass(
     return summary
 
 
+def run_ensemble_pass(
+    data_dir: str | Path,
+    split: str,
+    loc_dir: str | Path,
+    ensemble_dirs: Sequence[str | Path],
+    out_dir: str | Path,
+    min_clip_score: float = 0.02,
+    feather_px: float = 1.5,
+    limit: int = 0,
+    only_ids: Optional[Sequence[str]] = None,
+    device: Optional[str] = None,
+) -> Dict[str, object]:
+    """CLIP-delta ensemble over multiple saved prediction folders (zero extra generative VRAM)."""
+    import torch
+
+    if not ensemble_dirs:
+        raise ValueError("Provide at least one directory via --ensemble-dirs.")
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    loc_root = Path(loc_dir)
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    ens_roots = [Path(d) for d in ensemble_dirs]
+
+    examples = list_examples(data_dir, split=split)
+    if only_ids:
+        wanted = set(only_ids)
+        examples = [(eid, ep) for eid, ep in examples if eid in wanted]
+    if limit > 0:
+        examples = examples[:limit]
+
+    evaluator = Part2Evaluator(device=dev)
+    t0 = time.time()
+    rows = []
+    win_counts: Dict[str, int] = {}
+
+    for idx, (ex_id, ex_path) in enumerate(examples, 1):
+        ex = load_example(ex_path)
+        mt_pred, pred_xy = _load_loc_prediction(loc_root, ex_id)
+
+        cand_names: List[str] = []
+        cand_imgs: List[Image.Image] = []
+        for eroot in ens_roots:
+            im_path = eroot / ex_id / "image.png"
+            if im_path.is_file():
+                im = Image.open(im_path).convert("RGB")
+                # Ensure strict locality to loc_dir's MT_pred
+                im = composite_with_background(im, ex["T"], mt_pred, feather_px=feather_px)
+                cand_names.append(eroot.parent.name if eroot.name in ("train_preds", "test_preds") else eroot.name)
+                cand_imgs.append(im)
+
+        if cand_imgs and mt_pred.any():
+            scores = evaluator.score_edit_candidates(
+                ex["S"], ex["Sp"], ex["MS"], ex["T"], cand_imgs, mt_pred, cache_key=ex_id
+            )
+            best_i = int(np.argmax(scores))
+            best_pred_e = float(scores[best_i])
+            if best_pred_e >= min_clip_score:
+                chosen_name = cand_names[best_i]
+                best_img = cand_imgs[best_i]
+            else:
+                chosen_name = "identity_fallback"
+                best_img = ex["T"]
+                best_pred_e = 0.0
+        else:
+            chosen_name = "identity_fallback"
+            best_img = ex["T"]
+            best_pred_e = 0.0
+
+        win_counts[chosen_name] = win_counts.get(chosen_name, 0) + 1
+        save_prediction(out_root, ex_id, best_img, pred_xy[0], pred_xy[1], mask=mt_pred)
+
+        row: Dict[str, object] = {
+            "id": ex_id,
+            "chosen": chosen_name,
+            "pred_E": round(best_pred_e, 4),
+        }
+        if "MT" in ex:
+            gt_res = evaluator.score_example(ex, pred_xy, best_img, pred_mask=mt_pred)
+            row.update(
+                {
+                    "score": round(float(gt_res["score"]), 4),
+                    "L": round(float(gt_res["L"]), 4),
+                    "E": round(float(gt_res["E"]), 4),
+                    "B": round(float(gt_res["B"]), 4),
+                }
+            )
+        rows.append(row)
+
+    summary: Dict[str, object] = {
+        "split": split,
+        "stage": "ensemble",
+        "sources": [str(p) for p in ens_roots],
+        "win_counts": win_counts,
+        "n_examples": len(rows),
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+    if rows and "score" in rows[0]:
+        summary.update(
+            {
+                "score": round(float(np.mean([float(r["score"]) for r in rows])), 4),
+                "L": round(float(np.mean([float(r["L"]) for r in rows])), 4),
+                "E": round(float(np.mean([float(r["E"]) for r in rows])), 4),
+                "B": round(float(np.mean([float(r["B"]) for r in rows])), 4),
+            }
+        )
+        print("\n=== Ensemble Evaluation Summary ===", flush=True)
+        print(json.dumps(summary, indent=2), flush=True)
+    else:
+        print(f"\n=== Ensemble Complete ({len(rows)} examples) ===", flush=True)
+        print(json.dumps(summary, indent=2), flush=True)
+
+    (out_root / f"edit_{split}_metrics.json").write_text(
+        json.dumps({"summary": summary, "per_example": rows}, indent=2)
+    )
+    return summary
+
+
 def _default_data_dir() -> str:
     from src.config import get_config
 
@@ -1309,11 +1426,12 @@ def _default_data_dir() -> str:
 
 def main(argv: Optional[Sequence[str]] = None):
     parser = argparse.ArgumentParser(description="Part 2 Stage 3: VLM + Masked FlowEdit + CLIP Reranking.")
-    parser.add_argument("--stage", choices=["all", "prompts", "edit"], default="all")
+    parser.add_argument("--stage", choices=["all", "prompts", "edit", "ensemble"], default="all")
     parser.add_argument("--split", choices=["train", "test"], default="train")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--loc-dir", required=True, help="Directory with localized <id>/{mask.png,point.json}")
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
+    parser.add_argument("--ensemble-dirs", nargs="+", default=None, help="Saved prediction dirs to ensemble (for --stage ensemble)")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
     parser.add_argument("--backend", choices=["flowedit", "ipadapter"], default="flowedit", help="Editing backend for Pass 2")
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
@@ -1334,6 +1452,19 @@ def main(argv: Optional[Sequence[str]] = None):
 
     data_dir = args.data_dir or _default_data_dir()
     prompts_path = Path(args.prompts_json) if args.prompts_json else (Path(args.out_dir) / f"edit_prompts_{args.split}.json")
+
+    if args.stage == "ensemble":
+        run_ensemble_pass(
+            data_dir=data_dir,
+            split=args.split,
+            loc_dir=args.loc_dir,
+            ensemble_dirs=args.ensemble_dirs or [],
+            out_dir=args.out_dir,
+            feather_px=args.feather_px,
+            limit=args.limit,
+            only_ids=args.only_ids,
+        )
+        return
 
     if args.stage in ("all", "prompts"):
         run_prompt_pass(
