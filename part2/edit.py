@@ -54,7 +54,7 @@ DEFAULT_VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
 FALLBACK_VLM_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 DEFAULT_FLOW_MODEL = "stabilityai/stable-diffusion-3.5-medium"
 DEFAULT_INPAINT_MODEL = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
-DEFAULT_KONTEXT_MODEL = "black-forest-labs/FLUX.1-Kontext-dev"
+DEFAULT_ULTRAEDIT_MODEL = "BleachNick/SD3_UltraEdit_w_mask"
 
 
 # ---------------------------------------------------------------------------
@@ -974,48 +974,41 @@ class _MaskedInpaintEditor:
         return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
 
-def build_kontext_instruction(
+def build_edit_instruction(
     observed_change: str,
     src_prompt: str,
     edit_prompt: str,
     edit_type: str = "other",
 ) -> str:
-    """Build a direct imperative instruction for FLUX.1-Kontext from cached VLM fields."""
+    """Build a crisp imperative instruction for instruction-guided Flow Matching (UltraEdit)."""
     obs = str(observed_change or "").strip().rstrip(".")
     ed = str(edit_prompt or "").strip().rstrip(".")
     etype = str(edit_type or "other").strip().lower()
     if obs:
         if etype == "removal":
-            return (
-                f"Remove the object cleanly so only the natural surrounding background remains "
-                f"({obs}). Resulting image: {ed}. Keep all other parts of the image identical."
-            )
-        return (
-            f"Apply this exact visual change to the corresponding part: {obs}. "
-            f"Resulting image: {ed}. Keep everything else in the image completely unchanged."
-        )
-    return f"Edit the image so that it matches: {ed}. Keep everything else completely unchanged."
+            return f"Remove the object in the masked region ({obs}) so it becomes: {ed}."
+        return f"Edit the masked region ({obs}) so the image matches: {ed}."
+    return f"Edit the masked region so the image matches: {ed}."
 
 
-class _FluxKontextEditor:
-    """Purpose-built Flow Matching image editor (black-forest-labs/FLUX.1-Kontext-dev).
+class _UltraEditEditor:
+    """SD3 Flow Matching model trained on 4M mask-guided edits (BleachNick/SD3_UltraEdit_w_mask).
 
-    Two-step memory-safe loader that fits Colab T4 (12.7 GB RAM, 16 GB VRAM) AND L4 (24 GB):
-      1. Pre-encode all instructions with text encoders only, then unload text encoders completely.
-      2. Load ONLY FluxTransformer2DModel (4-bit NF4 ~6.2 GB on T4/L4; full bf16 on >=36 GB GPUs)
-         + VAE (~0.2 GB) directly on GPU (no slow CPU offload, <5 GB CPU RAM, ~7 GB VRAM).
+    Runs on standard upstream `diffusers` in 100% full fp16 (T4) / bf16 (L4) with ZERO quantization:
+      1. Step 2.1: Load only text encoders, pre-encode all instructions + empty prompt, then unload.
+      2. Step 2.2: Load only SD3Transformer2DModel (~4.2 GB) + VAE (~0.2 GB) + FlowMatchEulerDiscreteScheduler.
+      3. Run 3-way InstructPix2Pix Flow Matching ODE with [noisy_latents, image_latents, mask_latents].
     """
 
     def __init__(
         self,
-        model_id: str = DEFAULT_KONTEXT_MODEL,
+        model_id: str = DEFAULT_ULTRAEDIT_MODEL,
         edit_size: int = 512,
         device: str = "cuda",
-        offload_mode: str = "auto",
         instructions: Optional[Sequence[str]] = None,
     ):
         import torch
-        from diffusers import FluxKontextPipeline
+        from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, SD3Transformer2DModel
 
         self.model_id = model_id
         self.edit_size = int(edit_size)
@@ -1024,119 +1017,93 @@ class _FluxKontextEditor:
         self.dtype = torch.bfloat16 if major >= 8 else (
             torch.float16 if device == "cuda" else torch.float32
         )
-        vram_gb = (
-            torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            if device == "cuda"
-            else 0.0
-        )
-        self.use_4bit = (device == "cuda") and (vram_gb < 36.0)
         self._embed_cache: Dict[str, Tuple[object, object]] = {}
+        self._neg_embeds: Optional[Tuple[object, object]] = None
 
         if instructions:
             self._precompute_embeddings(instructions)
 
         print(
-            f"[edit/kontext] Step 2.2: Loading FLUX Kontext transformer "
-            f"({'4-bit NF4 ~6.2 GB' if self.use_4bit else str(self.dtype)}) + VAE...",
+            f"[edit/ultraedit] Step 2.2: Loading full-precision ({self.dtype}) SD3 UltraEdit transformer + VAE...",
             flush=True,
         )
-        if self.use_4bit:
-            from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
-            from diffusers import FluxTransformer2DModel
-
-            nf4_cfg = DiffusersBnBConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=self.dtype,
-            )
-            transformer = FluxTransformer2DModel.from_pretrained(
-                model_id,
-                subfolder="transformer",
-                quantization_config=nf4_cfg,
-                torch_dtype=self.dtype,
-            )
-            self.pipe = FluxKontextPipeline.from_pretrained(
-                model_id,
-                transformer=transformer,
-                text_encoder=None if instructions else None,
-                text_encoder_2=None if instructions else None,
-                tokenizer=None if instructions else None,
-                tokenizer_2=None if instructions else None,
-                torch_dtype=self.dtype,
-            )
-            # Move non-quantized VAE to GPU (transformer is already placed on GPU by bitsandbytes)
-            if self.pipe.vae is not None:
-                self.pipe.vae.to(device)
-        else:
-            self.pipe = FluxKontextPipeline.from_pretrained(
-                model_id,
-                text_encoder=None if instructions else None,
-                text_encoder_2=None if instructions else None,
-                tokenizer=None if instructions else None,
-                tokenizer_2=None if instructions else None,
-                torch_dtype=self.dtype,
-            )
-            if device == "cuda":
-                self.pipe.to(device)
-            else:
-                self.pipe.to("cpu")
-
-        self.pipe.set_progress_bar_config(disable=True)
-        print("[edit/kontext] FLUX Kontext ready!", flush=True)
+        self.transformer = SD3Transformer2DModel.from_pretrained(
+            model_id, subfolder="transformer", torch_dtype=self.dtype
+        ).to(device).eval()
+        self.vae = AutoencoderKL.from_pretrained(
+            model_id, subfolder="vae", torch_dtype=self.dtype
+        ).to(device).eval()
+        self.scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+            model_id, subfolder="scheduler"
+        )
+        self.in_channels = int(self.transformer.config.in_channels)
+        self.latent_channels = int(self.vae.config.latent_channels)
+        print(
+            f"[edit/ultraedit] Ready! (in_channels={self.in_channels}, latent_channels={self.latent_channels}, dtype={self.dtype})",
+            flush=True,
+        )
 
     def _precompute_embeddings(self, instructions: Sequence[str]):
-        """Pre-encode all Kontext instructions, then completely unload CLIP-L + T5-XXL."""
+        """Pre-encode all UltraEdit instructions in full fp16/bf16, then unload all text encoders."""
         import torch
-        from diffusers import FluxKontextPipeline
+        from diffusers import StableDiffusion3Pipeline
 
         unique_insts = list(dict.fromkeys(instructions))
         print(
-            f"[edit/kontext] Step 2.1: Encoding {len(unique_insts)} instructions "
-            f"(T5-XXL {'4-bit NF4' if self.use_4bit else str(self.dtype)})...",
+            f"[edit/ultraedit] Step 2.1: Loading full-precision ({self.dtype}) text encoders for {len(unique_insts)} instructions...",
             flush=True,
         )
-        te_kw: Dict[str, object] = {}
-        if self.use_4bit:
-            from transformers import BitsAndBytesConfig, T5EncoderModel
-
-            t5 = T5EncoderModel.from_pretrained(
-                self.model_id,
-                subfolder="text_encoder_2",
-                quantization_config=BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_compute_dtype=self.dtype,
-                    bnb_4bit_use_double_quant=True,
-                ),
-                device_map={"": 0},
-            )
-            te_kw["text_encoder_2"] = t5
-
-        te_pipe = FluxKontextPipeline.from_pretrained(
-            self.model_id,
-            transformer=None,
-            vae=None,
-            torch_dtype=self.dtype,
-            **te_kw,
+        te_pipe = StableDiffusion3Pipeline.from_pretrained(
+            self.model_id, transformer=None, vae=None, torch_dtype=self.dtype
         )
         if self.device == "cuda":
-            if te_pipe.text_encoder is not None:
-                te_pipe.text_encoder.to(self.device)
-            if not self.use_4bit and te_pipe.text_encoder_2 is not None:
-                te_pipe.text_encoder_2.to(self.device)
+            te_pipe.to(self.device)
 
         with torch.no_grad():
             for inst in unique_insts:
-                pe, pool, _ = te_pipe.encode_prompt(prompt=inst, prompt_2=inst, device=self.device)
+                pe, neg_pe, pool, neg_pool = te_pipe.encode_prompt(
+                    prompt=inst,
+                    prompt_2=inst,
+                    prompt_3=inst,
+                    negative_prompt="",
+                    negative_prompt_2="",
+                    negative_prompt_3="",
+                    do_classifier_free_guidance=True,
+                    device=self.device,
+                )
                 self._embed_cache[inst] = (pe.cpu(), pool.cpu())
+                if self._neg_embeds is None:
+                    self._neg_embeds = (neg_pe.cpu(), neg_pool.cpu())
 
         del te_pipe
-        if "text_encoder_2" in te_kw:
-            del te_kw["text_encoder_2"]
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        print("[edit/kontext] Instructions cached in RAM; text encoders unloaded!", flush=True)
+        print("[edit/ultraedit] Instructions cached in RAM; text encoders unloaded!", flush=True)
+
+    def _encode_rgb(self, img: Image.Image):
+        import torch
+
+        im = img.convert("RGB").resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
+        arr = np.asarray(im, dtype=np.float32) / 127.5 - 1.0
+        ten = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device, dtype=self.vae.dtype)
+        with torch.no_grad():
+            lat = self.vae.encode(ten).latent_dist.mode()
+            shift = getattr(self.vae.config, "shift_factor", 0.0) or 0.0
+            scale = getattr(self.vae.config, "scaling_factor", 1.0) or 1.0
+            return ((lat - shift) * scale).to(dtype=self.dtype)
+
+    def _decode_latent(self, lat) -> Image.Image:
+        import torch
+
+        shift = getattr(self.vae.config, "shift_factor", 0.0) or 0.0
+        scale = getattr(self.vae.config, "scaling_factor", 1.0) or 1.0
+        with torch.no_grad():
+            z = (lat.to(dtype=self.vae.dtype) / scale) + shift
+            img = self.vae.decode(z, return_dict=False)[0]
+            img = (img.float().clamp(-1.0, 1.0) + 1.0) * 127.5
+            arr = img[0].permute(1, 2, 0).cpu().numpy().round().astype(np.uint8)
+        return Image.fromarray(arr, mode="RGB").resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
     def edit(
         self,
@@ -1146,37 +1113,57 @@ class _FluxKontextEditor:
         edit_prompt: str,
         observed_change: str = "",
         edit_type: str = "other",
-        num_steps: int = 24,
-        t_max: float = 2.5,
+        num_steps: int = 30,
+        t_max: float = 7.5,
+        image_guidance_scale: float = 1.5,
         seed: int = 42,
     ) -> Image.Image:
         import torch
 
-        instruction = build_kontext_instruction(observed_change, src_prompt, edit_prompt, edit_type)
-        guidance = float(t_max) if float(t_max) > 1.0 else (2.5 if float(t_max) <= 0.75 else 4.5)
+        instruction = build_edit_instruction(observed_change, src_prompt, edit_prompt, edit_type)
+        # Map FlowEdit defaults (<=1.0) cleanly to UltraEdit text guidance scales (6.5 / 9.5)
+        guidance_scale = float(t_max) if float(t_max) > 1.0 else (6.5 if float(t_max) <= 0.75 else 9.5)
 
-        img_in = T.convert("RGB").resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
+        pe_c, pool_c = self._embed_cache[instruction]
+        pe_u, pool_u = self._neg_embeds
+        pe_3 = torch.cat([pe_c, pe_u, pe_u], dim=0).to(self.device, dtype=self.dtype)
+        pool_3 = torch.cat([pool_c, pool_u, pool_u], dim=0).to(self.device, dtype=self.dtype)
+
+        # Encode source image T and binary RGB mask (dilated slightly for seamless context)
+        img_lat = self._encode_rgb(T)
+        dil_m = dilate_mask(np.asarray(MT_pred, dtype=bool), radius=3)
+        mask_rgb = Image.fromarray(np.repeat(dil_m.astype(np.uint8)[..., None] * 255, 3, axis=-1), mode="RGB")
+        mask_lat = self._encode_rgb(mask_rgb)
+
+        zeros_lat = torch.zeros_like(img_lat)
+        img_lat_3 = torch.cat([img_lat, img_lat, zeros_lat], dim=0)
+        mask_lat_3 = torch.cat([mask_lat, mask_lat, zeros_lat], dim=0)
+
+        self.scheduler.set_timesteps(int(num_steps), device=self.device)
+        timesteps = self.scheduler.timesteps
         gen = torch.Generator(device=self.device).manual_seed(int(seed))
-
-        call_kw: Dict[str, object] = {
-            "image": img_in,
-            "guidance_scale": guidance,
-            "num_inference_steps": int(num_steps),
-            "height": self.edit_size,
-            "width": self.edit_size,
-            "generator": gen,
-        }
-        cached = self._embed_cache.get(instruction)
-        if cached is not None:
-            call_kw["prompt_embeds"] = cached[0].to(self.device, dtype=self.dtype)
-            call_kw["pooled_prompt_embeds"] = cached[1].to(self.device, dtype=self.dtype)
-        else:
-            call_kw["prompt"] = instruction
+        latents = torch.randn(img_lat.shape, generator=gen, device=self.device, dtype=self.dtype)
 
         with torch.no_grad():
-            out_img = self.pipe(**call_kw).images[0]
+            for t in timesteps:
+                lat_3 = torch.cat([latents, latents, latents], dim=0)
+                if self.in_channels >= 3 * self.latent_channels:
+                    model_in = torch.cat([lat_3, img_lat_3, mask_lat_3], dim=1)
+                else:
+                    model_in = torch.cat([lat_3, img_lat_3], dim=1)
 
-        return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+                v_3 = self.transformer(
+                    hidden_states=model_in,
+                    timestep=t.expand(3),
+                    encoder_hidden_states=pe_3,
+                    pooled_projections=pool_3,
+                    return_dict=False,
+                )[0]
+                v_text, v_img, v_uncond = v_3.chunk(3)
+                v = v_uncond + float(image_guidance_scale) * (v_img - v_uncond) + guidance_scale * (v_text - v_img)
+                latents = self.scheduler.step(v, t, latents, return_dict=False)[0]
+
+        return self._decode_latent(latents)
 
 
 # ---------------------------------------------------------------------------
@@ -1262,8 +1249,7 @@ def run_edit_pass(
     backend: str = "flowedit",
     flow_model: str = DEFAULT_FLOW_MODEL,
     inpaint_model: str = DEFAULT_INPAINT_MODEL,
-    kontext_model: str = DEFAULT_KONTEXT_MODEL,
-    kontext_offload: str = "auto",
+    ultraedit_model: str = DEFAULT_ULTRAEDIT_MODEL,
     edit_size: int = 512,
     num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
@@ -1277,7 +1263,7 @@ def run_edit_pass(
     only_ids: Optional[Sequence[str]] = None,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: Masked FlowEdit / Inpaint / FLUX-Kontext + Lab candidate + CLIP-delta reranking."""
+    """Pass 2: Masked FlowEdit / Inpaint / SD3 UltraEdit + Lab candidate + CLIP-delta reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -1298,29 +1284,28 @@ def run_edit_pass(
         examples = examples[:limit]
 
     evaluator = Part2Evaluator(device=dev)
-    if backend == "kontext":
-        kontext_insts = []
+    if backend == "ultraedit":
+        ue_insts = []
         for ex_id, _ in examples:
             pinfo = prompts.get(ex_id, {})
             sp = str(pinfo.get("src_prompt", "A photograph of a scene."))
             ep = str(pinfo.get("edit_prompt", sp))
-            kontext_insts.append(
-                build_kontext_instruction(
+            ue_insts.append(
+                build_edit_instruction(
                     str(pinfo.get("observed_change", "")),
                     sp,
                     ep,
                     str(pinfo.get("edit_type", "other")),
                 )
             )
-        editor = _FluxKontextEditor(
-            model_id=kontext_model,
+        editor = _UltraEditEditor(
+            model_id=ultraedit_model,
             edit_size=edit_size,
             device=dev,
-            offload_mode=kontext_offload,
-            instructions=kontext_insts,
+            instructions=ue_insts,
         )
-        active_model_name = kontext_model
-        cand_prefix = "kontext_g"
+        active_model_name = ultraedit_model
+        cand_prefix = "ultraedit_g"
     elif backend == "inpaint":
         editor = _MaskedInpaintEditor(
             model_id=inpaint_model,
@@ -1376,7 +1361,7 @@ def run_edit_pass(
                 )
 
             for k_idx, tmax in enumerate(t_max_list):
-                if backend == "kontext":
+                if backend == "ultraedit":
                     raw_ed = editor.edit(
                         ex["T"],
                         mt_pred,
@@ -1490,15 +1475,14 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--loc-dir", required=True, help="Directory with localized <id>/{mask.png,point.json}")
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
-    parser.add_argument("--backend", choices=["flowedit", "inpaint", "kontext"], default="flowedit", help="Editing backend for Pass 2")
+    parser.add_argument("--backend", choices=["flowedit", "inpaint", "ultraedit"], default="flowedit", help="Editing backend for Pass 2")
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
     parser.add_argument("--inpaint-model", default=DEFAULT_INPAINT_MODEL, help="Inpainting HF model id (for --backend inpaint)")
-    parser.add_argument("--kontext-model", default=DEFAULT_KONTEXT_MODEL, help="FLUX Kontext HF model id (for --backend kontext)")
-    parser.add_argument("--kontext-offload", choices=["auto", "sequential", "model", "none"], default="auto")
+    parser.add_argument("--ultraedit-model", default=DEFAULT_ULTRAEDIT_MODEL, help="SD3 UltraEdit HF model id (for --backend ultraedit)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=32)
-    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac / Inpaint strength / Kontext guidance")
+    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac / Inpaint strength / UltraEdit guidance")
     parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
@@ -1533,8 +1517,7 @@ def main(argv: Optional[Sequence[str]] = None):
             backend=args.backend,
             flow_model=args.flow_model,
             inpaint_model=args.inpaint_model,
-            kontext_model=args.kontext_model,
-            kontext_offload=args.kontext_offload,
+            ultraedit_model=args.ultraedit_model,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
             t_max_list=args.t_max,
