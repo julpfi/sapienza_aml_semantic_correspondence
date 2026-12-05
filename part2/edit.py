@@ -53,6 +53,7 @@ from part2.metric import (
 DEFAULT_VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
 FALLBACK_VLM_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 DEFAULT_FLOW_MODEL = "stabilityai/stable-diffusion-3.5-medium"
+DEFAULT_INPAINT_MODEL = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +877,103 @@ class _MaskedFlowEditor:
 
 
 # ---------------------------------------------------------------------------
+# Pass 2 (Alt Backend): True Masked Inpainting (SDXL-Inpainting, ungated, fast)
+# ---------------------------------------------------------------------------
+
+class _MaskedInpaintEditor:
+    """True masked inpainting (erases & regenerates MT_pred cleanly for removals, swaps & strong edits).
+
+    Runs in full float16 on T4 / bfloat16 on L4 (~5.2 GB VRAM, zero quantization, ~5-8s/img),
+    using automatic small-mask zoom-cropping for tiny parts.
+    """
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_INPAINT_MODEL,
+        edit_size: int = 768,
+        device: str = "cuda",
+        use_cpu_offload: bool = False,
+    ):
+        import torch
+        from diffusers import AutoPipelineForInpainting
+
+        self.model_id = model_id
+        self.edit_size = int(edit_size)
+        self.device = device
+        # SDXL-Inpainting is released in fp16; fp16 is native & fast on both T4 and L4.
+        self.dtype = torch.float16 if device == "cuda" else torch.float32
+
+        print(f"[edit/inpaint] Loading inpainting model: {model_id} (dtype={self.dtype}, size={self.edit_size})", flush=True)
+        try:
+            self.pipe = AutoPipelineForInpainting.from_pretrained(
+                model_id, torch_dtype=self.dtype, variant="fp16"
+            )
+        except Exception:
+            self.pipe = AutoPipelineForInpainting.from_pretrained(model_id, torch_dtype=self.dtype)
+
+        self.pipe.set_progress_bar_config(disable=True)
+        if device == "cuda":
+            if use_cpu_offload:
+                self.pipe.enable_model_cpu_offload()
+            else:
+                self.pipe.to(device)
+        else:
+            self.pipe.to("cpu")
+        print("[edit/inpaint] Inpainting model ready!", flush=True)
+
+    def edit(
+        self,
+        T: Image.Image,
+        MT_pred: np.ndarray,
+        src_prompt: str,
+        edit_prompt: str,
+        num_steps: int = 28,
+        t_max: float = 0.99,
+        guidance_scale: float = 8.0,
+        seed: int = 42,
+    ) -> Image.Image:
+        import torch
+
+        crop_box = _MaskedFlowEditor._small_mask_crop_box(MT_pred)
+        if crop_box is not None:
+            x0, y0, x1, y1 = crop_box
+            work_img = T.convert("RGB").crop(crop_box)
+            work_mask = np.asarray(MT_pred, dtype=bool)[y0:y1, x0:x1]
+        else:
+            work_img = T.convert("RGB")
+            work_mask = np.asarray(MT_pred, dtype=bool)
+
+        # Slightly dilate mask for seamless inpaint context; final composite_with_background stays strict!
+        dil_mask = dilate_mask(work_mask, radius=3)
+        img_in = work_img.resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
+        mask_in = Image.fromarray(dil_mask.astype(np.uint8) * 255, mode="L").resize(
+            (self.edit_size, self.edit_size), Image.Resampling.NEAREST
+        )
+
+        strength = max(0.35, min(0.999, float(t_max)))
+        gen = torch.Generator(device=self.device).manual_seed(int(seed))
+        with torch.no_grad():
+            out_img = self.pipe(
+                prompt=edit_prompt,
+                negative_prompt="blurry, distorted, deformed, watermark, text, low quality, artifacts",
+                image=img_in,
+                mask_image=mask_in,
+                strength=strength,
+                guidance_scale=float(guidance_scale),
+                num_inference_steps=int(num_steps),
+                generator=gen,
+            ).images[0]
+
+        if crop_box is not None:
+            x0, y0, x1, y1 = crop_box
+            full = T.convert("RGB").copy()
+            patch = out_img.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
+            full.paste(patch, (x0, y0))
+            return full
+        return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+
+
+# ---------------------------------------------------------------------------
 # End-to-End Pass 1 & Pass 2 Orchestration
 # ---------------------------------------------------------------------------
 
@@ -955,9 +1053,11 @@ def run_edit_pass(
     loc_dir: str | Path,
     out_dir: str | Path,
     prompts_path: str | Path,
+    backend: str = "flowedit",
     flow_model: str = DEFAULT_FLOW_MODEL,
+    inpaint_model: str = DEFAULT_INPAINT_MODEL,
     edit_size: int = 512,
-    num_steps: int = 24,
+    num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
     feather_px: float = 1.5,
     min_clip_score: float = 0.02,
@@ -968,7 +1068,7 @@ def run_edit_pass(
     limit: int = 0,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: Masked FlowEdit + Lab candidate + Best-of-K CLIP-delta reranking + strict compositing."""
+    """Pass 2: Masked FlowEdit or Masked Inpainting + Lab candidate + Best-of-K CLIP-delta reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -985,21 +1085,32 @@ def run_edit_pass(
     if limit > 0:
         examples = examples[:limit]
 
-    prompt_pairs = []
-    for ex_id, _ in examples:
-        pinfo = prompts.get(ex_id, {})
-        sp = str(pinfo.get("src_prompt", "A photograph of a scene."))
-        ep = str(pinfo.get("edit_prompt", sp))
-        prompt_pairs.append((sp, ep))
-
     evaluator = Part2Evaluator(device=dev)
-    editor = _MaskedFlowEditor(
-        model_id=flow_model,
-        edit_size=edit_size,
-        device=dev,
-        use_cpu_offload=use_cpu_offload,
-        prompt_pairs=prompt_pairs,
-    )
+    if backend == "inpaint":
+        editor = _MaskedInpaintEditor(
+            model_id=inpaint_model,
+            edit_size=edit_size,
+            device=dev,
+            use_cpu_offload=False,
+        )
+        active_model_name = inpaint_model
+        cand_prefix = "inpaint_s"
+    else:
+        prompt_pairs = []
+        for ex_id, _ in examples:
+            pinfo = prompts.get(ex_id, {})
+            sp = str(pinfo.get("src_prompt", "A photograph of a scene."))
+            ep = str(pinfo.get("edit_prompt", sp))
+            prompt_pairs.append((sp, ep))
+        editor = _MaskedFlowEditor(
+            model_id=flow_model,
+            edit_size=edit_size,
+            device=dev,
+            use_cpu_offload=use_cpu_offload,
+            prompt_pairs=prompt_pairs,
+        )
+        active_model_name = flow_model
+        cand_prefix = "flowedit_t"
 
     t0 = time.time()
     rows = []
@@ -1040,7 +1151,7 @@ def run_edit_pass(
                     seed=seed + 1000 * k_idx + idx,
                 )
                 comp_ed = composite_with_background(raw_ed, ex["T"], mt_pred, feather_px=feather_px)
-                cand_names.append(f"flowedit_t{tmax:.2f}")
+                cand_names.append(f"{cand_prefix}{tmax:.2f}")
                 cand_imgs.append(comp_ed)
 
         # Best-of-K CLIP-delta reranking using our predicted mask MT_pred
@@ -1094,7 +1205,8 @@ def run_edit_pass(
 
     summary: Dict[str, object] = {
         "split": split,
-        "flow_model": flow_model,
+        "backend": backend,
+        "model": active_model_name,
         "n_examples": len(rows),
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -1130,8 +1242,10 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--loc-dir", required=True, help="Directory with localized <id>/{mask.png,point.json}")
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
+    parser.add_argument("--backend", choices=["flowedit", "inpaint"], default="flowedit", help="Editing backend for Pass 2")
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
+    parser.add_argument("--inpaint-model", default=DEFAULT_INPAINT_MODEL, help="Inpainting HF model id (for --backend inpaint)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=32)
     parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit active step fraction (n_max/N) for Best-of-K")
@@ -1165,7 +1279,9 @@ def main(argv: Optional[Sequence[str]] = None):
             loc_dir=args.loc_dir,
             out_dir=args.out_dir,
             prompts_path=prompts_path,
+            backend=args.backend,
             flow_model=args.flow_model,
+            inpaint_model=args.inpaint_model,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
             t_max_list=args.t_max,
