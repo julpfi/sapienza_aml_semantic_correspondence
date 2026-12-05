@@ -676,8 +676,8 @@ class _MaskedFlowEditor:
             z_fe = z0_src.clone()
             # Use step-index fraction (n_max) so SD3.5's shift=3.0 schedule runs full active steps
             i_start = max(0, min(num_steps - 1, int(round((1.0 - float(t_max)) * num_steps))))
-            # Leave the last 4 steps unguided so SD3.5 refines natural textures cleanly
-            cg_end = max(i_start, num_steps - 4)
+            # Leave the last 8 steps unguided so SD3.5 refines natural textures cleanly
+            cg_end = max(i_start, num_steps - 8)
             use_cg = (
                 clip_helper is not None
                 and float(clip_guidance) > 0.0
@@ -971,12 +971,17 @@ class _ClipGuidanceHelper:
         self.mean = torch.tensor(CLIP_IMG_MEAN, device=device, dtype=torch.float32)[None, :, None, None]
         self.std = torch.tensor(CLIP_IMG_STD, device=device, dtype=torch.float32)[None, :, None, None]
 
-    def embed_tensor(self, img_01, mask_bool: np.ndarray):
+    def embed_tensor(self, img_01, mask_bool: np.ndarray, jitter_px: int = 0):
         """Differentiable L2-normalized CLIP ViT-B/32 embedding [1, 512] float32."""
         import torch
         import torch.nn.functional as F
 
         crop = _diff_masked_gray_crop(img_01.float(), mask_bool, pad=8, out_size=224)
+        if jitter_px > 0:
+            dy = int(torch.randint(-jitter_px, jitter_px + 1, (1,)).item())
+            dx = int(torch.randint(-jitter_px, jitter_px + 1, (1,)).item())
+            if dy != 0 or dx != 0:
+                crop = torch.roll(crop, shifts=(dy, dx), dims=(2, 3))
         px = (crop - self.mean) / self.std
         feats = self.clip_model.get_image_features(pixel_values=px)
         if not isinstance(feats, torch.Tensor):
@@ -994,9 +999,10 @@ class _ClipGuidanceHelper:
         delta_s_t,
         e_t_orig,
         crop_box: Optional[Tuple[int, int, int, int]] = None,
-        reg_weight: float = 0.015,
+        reg_weight: float = 0.025,
+        tv_weight: float = 0.35,
     ):
-        """Return RMS-normalized masked gradient of CLIP E_i wrt z_fe (keeps natural manifold via reg)."""
+        """Return RMS-normalized masked gradient of CLIP E_i wrt z_fe with TV + jitter anti-adversarial reg."""
         import torch
         import torch.nn.functional as F
 
@@ -1014,27 +1020,35 @@ class _ClipGuidanceHelper:
             if crop_box is not None:
                 x0, y0, x1, y1 = crop_box
                 patch = F.interpolate(dec_01, size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False)
-                # Differentiable paste into full 256x256 target tensor
                 full_01 = T_full_01.clone()
                 full_01[:, :, y0:y1, x0:x1] = patch
             else:
                 full_01 = F.interpolate(dec_01, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
 
-            e_ed = self.embed_tensor(full_01, MT_pred)
+            # Average over 2 small random shifts (2px jitter) to block pixel-aligned adversarial CLIP noise
+            e_ed = 0.5 * (
+                self.embed_tensor(full_01, MT_pred, jitter_px=2)
+                + self.embed_tensor(full_01, MT_pred, jitter_px=2)
+            )
+            e_ed = F.normalize(e_ed, dim=-1)
             delta_t = e_ed - e_t_orig
             dt_norm = delta_t.norm(dim=-1).clamp_min(1e-6)
             cos_sim = (delta_t * delta_s_t).sum(dim=-1) / (dt_norm * ds_norm)
-            # Smoothly maximize directional alignment + relative magnitude (saturating near 1.05 * ||Delta_S||)
             mag_factor = (dt_norm / ds_norm).clamp(max=1.05)
-            # Use raw cos_sim (not clipped at 0) so even initially negative cosine gets pulled positive!
             obj = (cos_sim * mag_factor).mean()
-            # Mild latent proximity regularizer inside mask to discourage off-manifold noise
+
+            # Image-space Total Variation (TV) inside MT_pred to kill high-frequency rainbow speckles
+            mask_t = torch.from_numpy(np.asarray(MT_pred, dtype=bool)).to(full_01.device, dtype=torch.float32)[None, None]
+            tv_x = ((full_01[:, :, :, 1:] - full_01[:, :, :, :-1]).abs() * mask_t[:, :, :, 1:]).sum()
+            tv_y = ((full_01[:, :, 1:, :] - full_01[:, :, :-1, :]).abs() * mask_t[:, :, 1:, :]).sum()
+            tv = (tv_x + tv_y) / (mask_t.sum().clamp_min(1.0) * 3.0)
+
+            # Mild latent proximity regularizer inside mask to keep z_fe on SD3.5 manifold
             reg = ((z_in - z0_src.detach().float()) ** 2 * m_lat.float()).mean()
-            loss = obj - reg_weight * reg
+            loss = obj - tv_weight * tv - reg_weight * reg
             grad = torch.autograd.grad(loss, z_in)[0]
 
         grad = grad * m_lat.float()
-        # RMS-normalize strictly over active mask elements so step size is invariant to mask area!
         active = m_lat.float().sum().clamp_min(1.0) * z_fe.shape[1]
         rms = (grad.pow(2).sum() / active).sqrt().clamp_min(1e-6)
         return (grad / rms).to(dtype=z_fe.dtype)
@@ -1128,7 +1142,7 @@ def run_edit_pass(
     edit_size: int = 512,
     num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
-    clip_guidance: float = 0.25,
+    clip_guidance: float = 0.14,
     feather_px: float = 1.5,
     min_clip_score: float = 0.02,
     use_lab_candidate: bool = True,
@@ -1329,7 +1343,7 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=32)
     parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit active step fraction (n_max/N) for Best-of-K")
-    parser.add_argument("--clip-guidance", type=float, default=0.25, help="Differentiable CLIP guidance step size on z_fe (0 to disable)")
+    parser.add_argument("--clip-guidance", type=float, default=0.14, help="Differentiable CLIP guidance step size on z_fe (0 to disable)")
     parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
