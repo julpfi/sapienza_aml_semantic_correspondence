@@ -54,6 +54,7 @@ DEFAULT_VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
 FALLBACK_VLM_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 DEFAULT_FLOW_MODEL = "stabilityai/stable-diffusion-3.5-medium"
 DEFAULT_INPAINT_MODEL = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
+DEFAULT_KONTEXT_MODEL = "black-forest-labs/FLUX.1-Kontext-dev"
 
 
 # ---------------------------------------------------------------------------
@@ -973,6 +974,111 @@ class _MaskedInpaintEditor:
         return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
 
+def build_kontext_instruction(
+    observed_change: str,
+    src_prompt: str,
+    edit_prompt: str,
+    edit_type: str = "other",
+) -> str:
+    """Build a direct imperative instruction for FLUX.1-Kontext from cached VLM fields."""
+    obs = str(observed_change or "").strip().rstrip(".")
+    ed = str(edit_prompt or "").strip().rstrip(".")
+    etype = str(edit_type or "other").strip().lower()
+    if obs:
+        if etype == "removal":
+            return (
+                f"Remove the object cleanly so only the natural surrounding background remains "
+                f"({obs}). Resulting image: {ed}. Keep all other parts of the image identical."
+            )
+        return (
+            f"Apply this exact visual change to the corresponding part: {obs}. "
+            f"Resulting image: {ed}. Keep everything else in the image completely unchanged."
+        )
+    return f"Edit the image so that it matches: {ed}. Keep everything else completely unchanged."
+
+
+class _FluxKontextEditor:
+    """Purpose-built Flow Matching image editor (black-forest-labs/FLUX.1-Kontext-dev).
+
+    Takes clean target image T directly as context tokens (no inversion, no FlowEdit noise)
+    + imperative instruction, then composites strictly inside MT_pred in Pass 2.
+    """
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_KONTEXT_MODEL,
+        edit_size: int = 512,
+        device: str = "cuda",
+        offload_mode: str = "auto",
+    ):
+        import torch
+        from diffusers import FluxKontextPipeline
+
+        self.model_id = model_id
+        self.edit_size = int(edit_size)
+        self.device = device
+        major = torch.cuda.get_device_capability(0)[0] if device == "cuda" else 0
+        self.dtype = torch.bfloat16 if major >= 8 else (
+            torch.float16 if device == "cuda" else torch.float32
+        )
+
+        print(
+            f"[edit/kontext] Loading FLUX Kontext: {model_id} (dtype={self.dtype}, size={self.edit_size}, offload={offload_mode})",
+            flush=True,
+        )
+        self.pipe = FluxKontextPipeline.from_pretrained(model_id, torch_dtype=self.dtype)
+        self.pipe.set_progress_bar_config(disable=True)
+
+        if device == "cuda":
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            mode = offload_mode
+            if mode == "auto":
+                mode = "none" if vram_gb >= 36.0 else "sequential"
+            if mode == "none":
+                self.pipe.to(device)
+            elif mode == "model":
+                self.pipe.enable_model_cpu_offload()
+            else:
+                # Safe full-precision execution on both T4 (16 GB) and L4 (24 GB)
+                self.pipe.enable_sequential_cpu_offload()
+        else:
+            self.pipe.to("cpu")
+        print("[edit/kontext] FLUX Kontext ready (100% full precision)!", flush=True)
+
+    def edit(
+        self,
+        T: Image.Image,
+        MT_pred: np.ndarray,
+        src_prompt: str,
+        edit_prompt: str,
+        observed_change: str = "",
+        edit_type: str = "other",
+        num_steps: int = 24,
+        t_max: float = 2.5,
+        seed: int = 42,
+    ) -> Image.Image:
+        import torch
+
+        instruction = build_kontext_instruction(observed_change, src_prompt, edit_prompt, edit_type)
+        # If caller passes FlowEdit defaults (<=1.0), map cleanly to Kontext guidance scales
+        guidance = float(t_max) if float(t_max) > 1.0 else (2.5 if float(t_max) <= 0.75 else 4.5)
+
+        img_in = T.convert("RGB").resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        with torch.no_grad():
+            out_img = self.pipe(
+                image=img_in,
+                prompt=instruction,
+                guidance_scale=guidance,
+                num_inference_steps=int(num_steps),
+                height=self.edit_size,
+                width=self.edit_size,
+                generator=gen,
+            ).images[0]
+
+        return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+
+
 # ---------------------------------------------------------------------------
 # End-to-End Pass 1 & Pass 2 Orchestration
 # ---------------------------------------------------------------------------
@@ -1056,6 +1162,8 @@ def run_edit_pass(
     backend: str = "flowedit",
     flow_model: str = DEFAULT_FLOW_MODEL,
     inpaint_model: str = DEFAULT_INPAINT_MODEL,
+    kontext_model: str = DEFAULT_KONTEXT_MODEL,
+    kontext_offload: str = "auto",
     edit_size: int = 512,
     num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
@@ -1066,9 +1174,10 @@ def run_edit_pass(
     use_cpu_offload: bool = True,
     seed: int = 42,
     limit: int = 0,
+    only_ids: Optional[Sequence[str]] = None,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: Masked FlowEdit or Masked Inpainting + Lab candidate + Best-of-K CLIP-delta reranking."""
+    """Pass 2: Masked FlowEdit / Inpaint / FLUX-Kontext + Lab candidate + CLIP-delta reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -1082,11 +1191,23 @@ def run_edit_pass(
     prompts: Dict[str, Dict[str, object]] = json.loads(p_path.read_text())
 
     examples = list_examples(data_dir, split=split)
+    if only_ids:
+        wanted = set(only_ids)
+        examples = [(eid, ep) for eid, ep in examples if eid in wanted]
     if limit > 0:
         examples = examples[:limit]
 
     evaluator = Part2Evaluator(device=dev)
-    if backend == "inpaint":
+    if backend == "kontext":
+        editor = _FluxKontextEditor(
+            model_id=kontext_model,
+            edit_size=edit_size,
+            device=dev,
+            offload_mode=kontext_offload,
+        )
+        active_model_name = kontext_model
+        cand_prefix = "kontext_g"
+    elif backend == "inpaint":
         editor = _MaskedInpaintEditor(
             model_id=inpaint_model,
             edit_size=edit_size,
@@ -1141,15 +1262,28 @@ def run_edit_pass(
                 )
 
             for k_idx, tmax in enumerate(t_max_list):
-                raw_ed = editor.edit(
-                    ex["T"],
-                    mt_pred,
-                    src_prompt=src_prompt,
-                    edit_prompt=edit_prompt,
-                    num_steps=num_steps,
-                    t_max=float(tmax),
-                    seed=seed + 1000 * k_idx + idx,
-                )
+                if backend == "kontext":
+                    raw_ed = editor.edit(
+                        ex["T"],
+                        mt_pred,
+                        src_prompt=src_prompt,
+                        edit_prompt=edit_prompt,
+                        observed_change=str(pinfo.get("observed_change", "")),
+                        edit_type=edit_type,
+                        num_steps=num_steps,
+                        t_max=float(tmax),
+                        seed=seed + 1000 * k_idx + idx,
+                    )
+                else:
+                    raw_ed = editor.edit(
+                        ex["T"],
+                        mt_pred,
+                        src_prompt=src_prompt,
+                        edit_prompt=edit_prompt,
+                        num_steps=num_steps,
+                        t_max=float(tmax),
+                        seed=seed + 1000 * k_idx + idx,
+                    )
                 comp_ed = composite_with_background(raw_ed, ex["T"], mt_pred, feather_px=feather_px)
                 cand_names.append(f"{cand_prefix}{tmax:.2f}")
                 cand_imgs.append(comp_ed)
@@ -1242,13 +1376,16 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--loc-dir", required=True, help="Directory with localized <id>/{mask.png,point.json}")
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
-    parser.add_argument("--backend", choices=["flowedit", "inpaint"], default="flowedit", help="Editing backend for Pass 2")
+    parser.add_argument("--backend", choices=["flowedit", "inpaint", "kontext"], default="flowedit", help="Editing backend for Pass 2")
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
     parser.add_argument("--inpaint-model", default=DEFAULT_INPAINT_MODEL, help="Inpainting HF model id (for --backend inpaint)")
+    parser.add_argument("--kontext-model", default=DEFAULT_KONTEXT_MODEL, help="FLUX Kontext HF model id (for --backend kontext)")
+    parser.add_argument("--kontext-offload", choices=["auto", "sequential", "model", "none"], default="auto")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=32)
-    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit active step fraction (n_max/N) for Best-of-K")
+    parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac / Inpaint strength / Kontext guidance")
+    parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
     parser.add_argument("--no-lab", action="store_true", help="Disable fast Lab color-transfer candidate")
@@ -1282,6 +1419,8 @@ def main(argv: Optional[Sequence[str]] = None):
             backend=args.backend,
             flow_model=args.flow_model,
             inpaint_model=args.inpaint_model,
+            kontext_model=args.kontext_model,
+            kontext_offload=args.kontext_offload,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
             t_max_list=args.t_max,
@@ -1291,6 +1430,7 @@ def main(argv: Optional[Sequence[str]] = None):
             use_cpu_offload=not args.no_cpu_offload,
             seed=args.seed,
             limit=args.limit,
+            only_ids=args.only_ids,
         )
 
 
