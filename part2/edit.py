@@ -912,32 +912,38 @@ class _IpAdapterInpaintEditor:
             ip_repo,
             subfolder="models/image_encoder",
             torch_dtype=self.dtype,
-        )
+            low_cpu_mem_usage=True,
+        ).to(device)
         try:
             self.pipe = AutoPipelineForInpainting.from_pretrained(
                 base_model,
                 image_encoder=image_encoder,
                 torch_dtype=self.dtype,
                 variant="fp16",
+                low_cpu_mem_usage=True,
             )
         except Exception:
             self.pipe = AutoPipelineForInpainting.from_pretrained(
                 base_model,
                 image_encoder=image_encoder,
                 torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
             )
+
+        # Move base SDXL pipeline to GPU FIRST to free CPU RAM before loading IP-Adapter weights
+        if device == "cuda":
+            self.pipe.to(device)
+        gc.collect()
 
         self.pipe.load_ip_adapter(
             ip_repo,
             subfolder="sdxl_models",
             weight_name="ip-adapter-plus_sdxl_vit-h.safetensors",
         )
-        self.pipe.set_ip_adapter_scale(self.ip_scale)
-        self.pipe.set_progress_bar_config(disable=True)
         if device == "cuda":
             self.pipe.to(device)
-        else:
-            self.pipe.to("cpu")
+        self.pipe.set_ip_adapter_scale(self.ip_scale)
+        self.pipe.set_progress_bar_config(disable=True)
         print("[edit/ipadapter] IP-Adapter-Plus + SDXL-Inpainting ready!", flush=True)
 
     @staticmethod
