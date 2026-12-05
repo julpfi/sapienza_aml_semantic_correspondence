@@ -251,6 +251,7 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
         try:
             obj = json.loads(match.group(0))
             obs = str(obj.get("observed_change", "")).strip()
+            inst = str(obj.get("edit_instruction", "")).strip()
             src_p = str(obj.get("src_prompt", "")).strip()
             ed_p = str(obj.get("edit_prompt", "")).strip()
             etype = str(obj.get("edit_type", "other")).strip().lower()
@@ -259,6 +260,7 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
             if src_p and ed_p:
                 return {
                     "observed_change": obs,
+                    "edit_instruction": inst,
                     "src_prompt": src_p,
                     "edit_prompt": ed_p,
                     "edit_type": etype,
@@ -277,29 +279,27 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
 # Pass 1: VLM Edit Prompt Describer
 # ---------------------------------------------------------------------------
 
-VLM_SYSTEM_INSTRUCTION = """You are writing text prompts for an image-editing diffusion model.
+VLM_SYSTEM_INSTRUCTION = """You are writing short, exact image-editing instructions for a diffusion model.
 You are given 4 images:
-- Image 1 (BEFORE): zoomed view of a source object part before an edit.
-- Image 2 (AFTER): zoomed view of the EXACT SAME part after the edit.
-- Image 3 (TARGET): a full target photo we want to edit.
-- Image 4 (TARGET PART): zoomed view of the corresponding part in Image 3 that we will edit.
+- Image 1 (BEFORE): zoomed view of a part in a source photo BEFORE an edit.
+- Image 2 (AFTER): zoomed view of the EXACT SAME region AFTER the edit.
+- Image 3 (TARGET): a new full target photo to edit.
+- Image 4 (TARGET PART): zoomed view of the corresponding region in Image 3 that will be edited.
 
-Task:
-1. Compare Image 1 vs Image 2 and state in "observed_change" what visually changed in the bright un-dimmed region (e.g., color changed to bright blue, dog was removed revealing the wooden bench, bird became a green cartoon parrot, checkered pattern added).
-2. Write "src_prompt": a natural, concrete photo caption of Image 3 AS IT CURRENTLY LOOKS, explicitly mentioning the part shown in Image 4 and its current color/appearance.
-3. Write "edit_prompt": the EXACT SAME sentence as "src_prompt", changing ONLY the words describing the part in Image 4 so that the exact same edit from Image 1->2 is applied to Image 3.
-   - For object removal, replace that object with the surrounding background (e.g. "an empty wooden bench", "empty grass", "plain sky").
-   - NEVER mention words like "source", "target", "outline", "mask", "highlight", "dimmed", "edited", or "image 1/2/3/4".
-   - "edit_prompt" MUST differ from "src_prompt" unless Image 1 and Image 2 are truly identical.
-4. Set "edit_type" to one of: "color", "removal", "replace", "style", "none".
+Step-by-step analysis (look VERY carefully at the bright un-dimmed region of Image 1 vs Image 2):
+1. First decide WHICH category the edit from Image 1 -> Image 2 belongs to:
+   - "removal": the object/part visible in Image 1 DISAPPEARED in Image 2 and was replaced by background (sky, grass, water, wall, hair, etc.).
+   - "color": the same object/part is still there in Image 2, only its color or brightness changed.
+   - "style": the same object/part is still there, but its texture/pattern/material changed (e.g. checkered, woven straw, metallic, striped).
+   - "replace": the object/part in Image 1 was replaced by a DIFFERENT object or style (e.g. real bird -> cartoon parrot).
+   - "none": Image 1 and Image 2 look virtually identical.
+2. Write "observed_change": one factual sentence describing ONLY what visually changed from Image 1 to Image 2 (do NOT invent objects that are not visible).
+3. Write "edit_instruction": one short, direct imperative command (5-15 words) to apply that EXACT change to the part shown in Image 4 inside Image 3, matching Image 3's own background if it is a removal.
+4. Write "src_prompt" and "edit_prompt": two short matching captions of Image 3 BEFORE and AFTER the edit (for FlowEdit compatibility).
+   - NEVER use words like "source", "target", "outline", "mask", "highlight", "dimmed", or "image 1/2/3/4".
 
-Example 1 (color edit):
-{"observed_change": "the owl's beak changed from yellow-black to bright blue", "src_prompt": "A close-up photo of a barn owl perched on a mossy branch with a pale tan beak", "edit_prompt": "A close-up photo of a barn owl perched on a mossy branch with a bright blue beak", "edit_type": "color"}
-
-Example 2 (removal edit):
-{"observed_change": "the small white dog sitting on the park bench was removed, leaving empty green bench slats", "src_prompt": "A smiling older man sitting on a wooden park bench holding a golden retriever dog", "edit_prompt": "A smiling older man sitting alone on an empty wooden park bench with no dog", "edit_type": "removal"}
-
-Respond ONLY with valid JSON."""
+Respond ONLY with valid JSON:
+{"edit_type": "...", "observed_change": "...", "edit_instruction": "...", "src_prompt": "...", "edit_prompt": "..."}"""
 
 
 class _VlmEditDescriber:
@@ -979,8 +979,12 @@ def build_edit_instruction(
     src_prompt: str,
     edit_prompt: str,
     edit_type: str = "other",
+    edit_instruction: str = "",
 ) -> str:
     """Build a crisp imperative instruction for instruction-guided Flow Matching (UltraEdit)."""
+    direct = str(edit_instruction or "").strip()
+    if direct:
+        return direct
     obs = str(observed_change or "").strip().rstrip(".")
     ed = str(edit_prompt or "").strip().rstrip(".")
     etype = str(edit_type or "other").strip().lower()
@@ -1113,16 +1117,24 @@ class _UltraEditEditor:
         edit_prompt: str,
         observed_change: str = "",
         edit_type: str = "other",
+        edit_instruction: str = "",
         num_steps: int = 30,
         t_max: float = 7.5,
-        image_guidance_scale: float = 1.5,
+        image_guidance_scale: Optional[float] = None,
         seed: int = 42,
     ) -> Image.Image:
         import torch
 
-        instruction = build_edit_instruction(observed_change, src_prompt, edit_prompt, edit_type)
-        # Map FlowEdit defaults (<=1.0) cleanly to UltraEdit text guidance scales (6.5 / 9.5)
-        guidance_scale = float(t_max) if float(t_max) > 1.0 else (6.5 if float(t_max) <= 0.75 else 9.5)
+        instruction = build_edit_instruction(
+            observed_change, src_prompt, edit_prompt, edit_type, edit_instruction=edit_instruction
+        )
+        # Map FlowEdit defaults (<=1.0) cleanly to UltraEdit text guidance scales (7.5 / 9.5)
+        guidance_scale = float(t_max) if float(t_max) > 1.0 else (7.5 if float(t_max) <= 0.75 else 9.5)
+        # Stronger text guidance uses lower image_guidance (1.15) so removals/swaps can erase the old object!
+        if image_guidance_scale is None:
+            img_g = 1.15 if (guidance_scale >= 8.5 or edit_type == "removal") else 1.5
+        else:
+            img_g = float(image_guidance_scale)
 
         pe_c, pool_c = self._embed_cache[instruction]
         pe_u, pool_u = self._neg_embeds
@@ -1160,7 +1172,7 @@ class _UltraEditEditor:
                     return_dict=False,
                 )[0]
                 v_text, v_img, v_uncond = v_3.chunk(3)
-                v = v_uncond + float(image_guidance_scale) * (v_img - v_uncond) + guidance_scale * (v_text - v_img)
+                v = v_uncond + img_g * (v_img - v_uncond) + guidance_scale * (v_text - v_img)
                 latents = self.scheduler.step(v, t, latents, return_dict=False)[0]
 
         return self._decode_latent(latents)
@@ -1193,6 +1205,7 @@ def run_prompt_pass(
     prompts_path: str | Path,
     vlm_model: str = DEFAULT_VLM_MODEL,
     limit: int = 0,
+    only_ids: Optional[Sequence[str]] = None,
     device: Optional[str] = None,
     force: bool = False,
 ) -> Dict[str, Dict[str, object]]:
@@ -1209,6 +1222,9 @@ def run_prompt_pass(
         prompts = json.loads(p_path.read_text())
 
     examples = list_examples(data_dir, split=split)
+    if only_ids:
+        wanted = set(only_ids)
+        examples = [(eid, ep) for eid, ep in examples if eid in wanted]
     if limit > 0:
         examples = examples[:limit]
 
@@ -1296,6 +1312,7 @@ def run_edit_pass(
                     sp,
                     ep,
                     str(pinfo.get("edit_type", "other")),
+                    edit_instruction=str(pinfo.get("edit_instruction", "")),
                 )
             )
         editor = _UltraEditEditor(
@@ -1369,6 +1386,7 @@ def run_edit_pass(
                         edit_prompt=edit_prompt,
                         observed_change=str(pinfo.get("observed_change", "")),
                         edit_type=edit_type,
+                        edit_instruction=str(pinfo.get("edit_instruction", "")),
                         num_steps=num_steps,
                         t_max=float(tmax),
                         seed=seed + 1000 * k_idx + idx,
@@ -1504,6 +1522,7 @@ def main(argv: Optional[Sequence[str]] = None):
             prompts_path=prompts_path,
             vlm_model=args.vlm_model,
             limit=args.limit,
+            only_ids=args.only_ids,
             force=args.force_prompts,
         )
 
