@@ -1,0 +1,10 @@
+torch>=2.1
+diffusers>=0.27
+transformers>=4.40
+accelerate
+scikit-learn
+scipy
+numpy
+Pillow
+matplotlib
+safetensors
