@@ -1,0 +1,21 @@
+[14:50:32] device = cpu
+[14:50:32] 99 folders found
+/home/user/.local/lib/python3.14/site-packages/huggingface_hub/utils/_validators.py:205: UserWarning: The `local_dir_use_symlinks` argument is deprecated and ignored in `hf_hub_download`. Downloading to a local directory does not use symlinks anymore.
+  warnings.warn(
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[14:50:36] encoding 297 crops with stabilityai/sd-vae-ft-mse
+[14:52:17] aligning source edits onto target parts (entropic OT) and extracting edit vectors
+Loading weights:   0%|          | 0/398 [00:00<?, ?it/s]Loading weights: 100%|██████████| 398/398 [00:00<00:00, 40746.25it/s]
+[14:52:21] computing CLIP dS for every folder
+[14:52:32] k = 6 (auto-selected 6); sizes = [23, 19, 17, 17, 13, 10]
+[14:52:33] CLIP cohesion: intra = 0.316, null = 0.504, z = -30.2, p = 0.0010, silhouette = 0.213
+[14:52:33] agreement with hidden types: ARI = 0.834, NMI = 0.894
+[14:52:33] training flow matching on 79 folders, 20 held out
+[14:58:41] decoding transfers and scoring with the CLIP edit term
+[15:04:28]   E[       VAE recon]  all 0.054  train 0.057  holdout 0.045
+[15:04:28]   E[      Naive dz_S]  all 0.208  train 0.218  holdout 0.169
+[15:04:28]   E[   OT-aligned dz]  all 0.189  train 0.200  holdout 0.145
+[15:04:28]   E[ Direction shift]  all 0.153  train 0.161  holdout 0.123
+[15:04:28]   E[Flow (direction)]  all 0.206  train 0.220  holdout 0.151
+[15:04:28] writing artifacts
+[15:04:31] done -> outputs/synthetic_run
