@@ -55,6 +55,47 @@ FALLBACK_VLM_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 DEFAULT_FLOW_MODEL = "stabilityai/stable-diffusion-3.5-medium"
 DEFAULT_IPADAPTER_BASE = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 DEFAULT_IPADAPTER_REPO = "h94/IP-Adapter"
+DEFAULT_VISUALCLOZE_MODEL = "VisualCloze/VisualClozePipeline-384"
+
+
+def _erode_mask(mask_bool: np.ndarray, radius: int = 2) -> np.ndarray:
+    """Erode a boolean mask by radius pixels using ~dilate(~mask)."""
+    m = np.asarray(mask_bool, dtype=bool)
+    if radius <= 0 or not m.any():
+        return m.copy()
+    return ~dilate_mask(~m, radius=radius)
+
+
+def _score_candidates_robust(
+    evaluator: Part2Evaluator,
+    S: Image.Image,
+    Sp: Image.Image,
+    MS: np.ndarray,
+    T: Image.Image,
+    cand_imgs: Sequence[Image.Image],
+    mt_pred: np.ndarray,
+    cache_key: Optional[str] = None,
+    robust: bool = True,
+) -> List[float]:
+    """Score edit candidates with optional mask-jitter averaging (mt_pred, +2px, -2px)."""
+    if not cand_imgs:
+        return []
+    if not robust:
+        return evaluator.score_edit_candidates(S, Sp, MS, T, cand_imgs, mt_pred, cache_key=cache_key)
+
+    masks: List[np.ndarray] = [np.asarray(mt_pred, dtype=bool)]
+    dil = dilate_mask(masks[0], radius=2)
+    if dil.any() and not np.array_equal(dil, masks[0]):
+        masks.append(dil)
+    ero = _erode_mask(masks[0], radius=2)
+    if int(ero.sum()) >= 16 and not np.array_equal(ero, masks[0]):
+        masks.append(ero)
+
+    accum = np.zeros(len(cand_imgs), dtype=np.float64)
+    for m in masks:
+        sc = evaluator.score_edit_candidates(S, Sp, MS, T, cand_imgs, m, cache_key=cache_key)
+        accum += np.asarray(sc, dtype=np.float64)
+    return (accum / float(len(masks))).tolist()
 
 
 # ---------------------------------------------------------------------------
@@ -1024,6 +1065,278 @@ class _IpAdapterInpaintEditor:
         return out_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
 
+class _VisualClozeEditor:
+    """Visual In-Context Diffusion editor using VisualClozeGenerationPipeline (FLUX.1-Fill-dev).
+
+    Eliminates the VLM text bottleneck completely (zero LLM/VLM on T; 100% Slide-13 compliant).
+    Designed to run seamlessly on both Colab L4 (22.5 GB, native bf16) and T4 / 2x T4 (15 GB)
+    using 4-bit NF4 quantization (~10.4 GB total VRAM, zero CPU offloading needed).
+
+    Supports:
+      - 3-column mask-guided grid: [[S, MS_mask, S'], [T, MT_mask, None]]
+      - 2-column pure analogy grid: [[S, S'], [T, None]]
+      - Strict square paired zoom-cropping for small masks (<12% image area)
+    """
+
+    TASK_PROMPT_3COL = (
+        "Each row shows a local image editing task where [IMAGE2] is a binary white-on-black mask "
+        "indicating the exact region to modify in [IMAGE1], resulting in [IMAGE3] with only the "
+        "masked region edited to match the demonstrated change while preserving everything else."
+    )
+    TASK_PROMPT_2COL = (
+        "Each row shows an image editing task that transforms [IMAGE1] into [IMAGE2] by applying "
+        "the exact same local edit to the corresponding object part while keeping the rest of the scene unchanged."
+    )
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_VISUALCLOZE_MODEL,
+        resolution: int = 384,
+        device: str = "cuda",
+        quant: str = "auto",
+        dtype_mode: str = "auto",
+        guidance_scale: float = 30.0,
+    ):
+        import torch
+
+        try:
+            from diffusers import (
+                BitsAndBytesConfig as DiffusersBnbConfig,
+                FluxTransformer2DModel,
+                VisualClozeGenerationPipeline,
+            )
+            from transformers import (
+                BitsAndBytesConfig as TransformersBnbConfig,
+                T5EncoderModel,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "VisualCloze requires diffusers>=0.34, transformers, accelerate, and bitsandbytes. "
+                "Install with: pip install -U diffusers transformers accelerate bitsandbytes"
+            ) from exc
+
+        self.model_id = model_id
+        self.resolution = int(resolution)
+        self.device = device
+        self.guidance_scale = float(guidance_scale)
+
+        is_cuda = device.startswith("cuda") and torch.cuda.is_available()
+        cc_major = 0
+        vram_gb = 0.0
+        if is_cuda:
+            dev_idx = torch.device(device).index or 0
+            cc_major = torch.cuda.get_device_capability(dev_idx)[0]
+            vram_gb = torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0 ** 3)
+
+        # FLUX overflows fp16 to NaN, so default to bf16 even on T4 (slow emulated bf16 on T4,
+        # blazing native bf16 on L4/A100). Allow explicit --vc-dtype fp16 override if desired.
+        if dtype_mode == "fp16":
+            self.dtype = torch.float16
+        elif dtype_mode == "bf16":
+            self.dtype = torch.bfloat16
+        else:
+            self.dtype = torch.bfloat16 if is_cuda else torch.float32
+
+        if quant == "auto":
+            if not is_cuda:
+                active_quant = "none"
+            elif vram_gb >= 36.0:
+                active_quant = "none"
+            else:
+                # NF4 fits comfortably (~10.4 GB) on both L4 (22.5 GB) and T4 (15 GB)
+                active_quant = "nf4"
+        else:
+            active_quant = quant
+
+        self.quant = active_quant
+        print(
+            f"[edit/visualcloze] Loading {model_id} (res={self.resolution}, quant={active_quant}, "
+            f"dtype={self.dtype}, device={device}, cc={cc_major}.x, vram={vram_gb:.1f}GB)...",
+            flush=True,
+        )
+
+        if is_cuda and active_quant in ("nf4", "int8"):
+            # Map quantized components directly onto the target CUDA device (never call pipe.to(cuda) later!)
+            dev_map = {"": dev_idx}
+            if active_quant == "nf4":
+                t5_q = TransformersBnbConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=self.dtype,
+                )
+                dit_q = DiffusersBnbConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=self.dtype,
+                )
+            else:
+                # int8 transformer (~12 GB) + nf4 T5-XXL (~2.8 GB) fits on L4 (22.5 GB)
+                t5_q = TransformersBnbConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=self.dtype,
+                )
+                dit_q = DiffusersBnbConfig(load_in_8bit=True)
+
+            print("[edit/visualcloze] Loading quantized T5-XXL text_encoder_2...", flush=True)
+            text_encoder_2 = T5EncoderModel.from_pretrained(
+                model_id,
+                subfolder="text_encoder_2",
+                quantization_config=t5_q,
+                torch_dtype=self.dtype,
+                device_map=dev_map,
+                low_cpu_mem_usage=True,
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            print(f"[edit/visualcloze] Loading quantized FluxTransformer2DModel ({active_quant})...", flush=True)
+            transformer = FluxTransformer2DModel.from_pretrained(
+                model_id,
+                subfolder="transformer",
+                quantization_config=dit_q,
+                torch_dtype=self.dtype,
+                device_map=dev_map,
+                low_cpu_mem_usage=True,
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            self.pipe = VisualClozeGenerationPipeline.from_pretrained(
+                model_id,
+                text_encoder_2=text_encoder_2,
+                transformer=transformer,
+                resolution=self.resolution,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+            # Move ONLY non-quantized modules to GPU (bitsandbytes forbids pipe.to(cuda))
+            target_dev = torch.device(f"cuda:{dev_idx}")
+            for comp in self.pipe.components.values():
+                if isinstance(comp, torch.nn.Module):
+                    if getattr(comp, "is_loaded_in_4bit", False) or getattr(comp, "is_loaded_in_8bit", False):
+                        continue
+                    comp.to(device=target_dev, dtype=self.dtype)
+        else:
+            self.pipe = VisualClozeGenerationPipeline.from_pretrained(
+                model_id,
+                resolution=self.resolution,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+            self.pipe.to(device)
+
+        if getattr(self.pipe, "vae", None) is not None:
+            try:
+                self.pipe.vae.enable_slicing()
+                self.pipe.vae.enable_tiling()
+            except Exception:
+                pass
+
+        if is_cuda:
+            alloc_gb = torch.cuda.memory_allocated(torch.device(device)) / (1024.0 ** 3)
+            print(f"[edit/visualcloze] Ready! GPU allocated: {alloc_gb:.2f} GB", flush=True)
+        else:
+            print("[edit/visualcloze] Ready (CPU)!", flush=True)
+
+    @staticmethod
+    def _mask_to_rgb(mask_bool: np.ndarray) -> Image.Image:
+        arr = (np.asarray(mask_bool, dtype=bool).astype(np.uint8) * 255)
+        return Image.fromarray(arr, mode="L").convert("RGB")
+
+    @staticmethod
+    def _unwrap_pil(out_images) -> Image.Image:
+        img = out_images
+        while isinstance(img, (list, tuple)):
+            img = img[0]
+        return img.convert("RGB")
+
+    @staticmethod
+    def _is_valid_image(img: Image.Image) -> bool:
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+        return bool(np.isfinite(arr).all() and float(arr.std()) > 0.5)
+
+    def edit(
+        self,
+        S: Image.Image,
+        Sp: Image.Image,
+        MS: np.ndarray,
+        T: Image.Image,
+        MT_pred: np.ndarray,
+        mode: str = "3col",
+        num_steps: int = 28,
+        guidance_scale: Optional[float] = None,
+        seed: int = 42,
+        mask_dilate_px: int = 2,
+    ) -> Optional[Image.Image]:
+        import torch
+
+        ms_bool = np.asarray(MS, dtype=bool)
+        mt_bool = np.asarray(MT_pred, dtype=bool)
+        ms_vis_mask = dilate_mask(ms_bool, radius=mask_dilate_px) if mask_dilate_px > 0 else ms_bool
+        mt_vis_mask = dilate_mask(mt_bool, radius=mask_dilate_px) if mask_dilate_px > 0 else mt_bool
+
+        # Paired Zoom-Crop for small masks (<12% image area) so tiny parts get ~100 DiT tokens
+        crop_s = _MaskedFlowEditor._small_mask_crop_box(ms_bool, max_area_frac=0.12)
+        crop_t = _MaskedFlowEditor._small_mask_crop_box(mt_bool, max_area_frac=0.12)
+
+        S_rgb = S.convert("RGB")
+        Sp_rgb = Sp.convert("RGB")
+        T_rgb = T.convert("RGB")
+        MS_rgb = self._mask_to_rgb(ms_vis_mask)
+        MT_rgb = self._mask_to_rgb(mt_vis_mask)
+
+        if crop_s is not None:
+            S_in = S_rgb.crop(crop_s)
+            Sp_in = Sp_rgb.crop(crop_s)
+            MS_in = MS_rgb.crop(crop_s)
+        else:
+            S_in, Sp_in, MS_in = S_rgb, Sp_rgb, MS_rgb
+
+        if crop_t is not None:
+            T_in = T_rgb.crop(crop_t)
+            MT_in = MT_rgb.crop(crop_t)
+        else:
+            T_in, MT_in = T_rgb, MT_rgb
+
+        if mode == "2col":
+            grid = [[S_in, Sp_in], [T_in, None]]
+            task_prompt = self.TASK_PROMPT_2COL
+        else:
+            grid = [[S_in, MS_in, Sp_in], [T_in, MT_in, None]]
+            task_prompt = self.TASK_PROMPT_3COL
+
+        gs = float(guidance_scale if guidance_scale is not None else self.guidance_scale)
+        gen = torch.Generator("cpu").manual_seed(int(seed))
+
+        with torch.inference_mode():
+            out = self.pipe(
+                task_prompt=task_prompt,
+                content_prompt=None,
+                image=grid,
+                guidance_scale=gs,
+                num_inference_steps=int(num_steps),
+                max_sequence_length=512,
+                generator=gen,
+            )
+
+        gen_img = self._unwrap_pil(out.images)
+        if not self._is_valid_image(gen_img):
+            print(f"[edit/visualcloze] WARNING: invalid/constant output for mode={mode}, seed={seed}; skipping.", flush=True)
+            return None
+
+        if crop_t is not None:
+            x0, y0, x1, y1 = crop_t
+            full = T_rgb.copy()
+            patch = gen_img.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
+            full.paste(patch, (x0, y0))
+            return full
+        return gen_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+
+
 # ---------------------------------------------------------------------------
 # End-to-End Pass 1 & Pass 2 Orchestration
 # ---------------------------------------------------------------------------
@@ -1107,14 +1420,22 @@ def run_edit_pass(
     split: str,
     loc_dir: str | Path,
     out_dir: str | Path,
-    prompts_path: str | Path,
+    prompts_path: Optional[str | Path] = None,
     backend: str = "flowedit",
     flow_model: str = DEFAULT_FLOW_MODEL,
+    visualcloze_model: str = DEFAULT_VISUALCLOZE_MODEL,
+    vc_resolution: int = 384,
+    vc_quant: str = "auto",
+    vc_dtype: str = "auto",
+    vc_modes: Sequence[str] = ("3col", "2col"),
+    vc_guidance: float = 30.0,
     ip_scale: float = 0.70,
     edit_size: int = 512,
     num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
     feather_px: float = 1.5,
+    mask_dilate_px: Optional[int] = None,
+    robust_rerank: Optional[bool] = None,
     min_clip_score: float = 0.02,
     use_lab_candidate: bool = True,
     use_anomaly_guard: bool = True,
@@ -1122,9 +1443,12 @@ def run_edit_pass(
     seed: int = 42,
     limit: int = 0,
     only_ids: Optional[Sequence[str]] = None,
+    shard_idx: int = 0,
+    num_shards: int = 1,
+    resume: bool = False,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: Masked FlowEdit or IP-Adapter-Plus + SDXL-Inpainting + Lab candidate + CLIP reranking."""
+    """Pass 2: VisualCloze, Masked FlowEdit, or IP-Adapter-Plus + Lab candidate + CLIP reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -1132,10 +1456,18 @@ def run_edit_pass(
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    p_path = Path(prompts_path)
-    if not p_path.is_file():
-        raise FileNotFoundError(f"Missing prompts file: {p_path}. Run --stage prompts first.")
-    prompts: Dict[str, Dict[str, object]] = json.loads(p_path.read_text())
+    # Defaults tuned per backend while preserving backward compatibility
+    eff_dilate_px = int(mask_dilate_px) if mask_dilate_px is not None else (2 if backend == "visualcloze" else 0)
+    eff_robust_rerank = bool(robust_rerank) if robust_rerank is not None else (backend == "visualcloze")
+
+    prompts: Dict[str, Dict[str, object]] = {}
+    if backend != "visualcloze":
+        if prompts_path is None:
+            raise FileNotFoundError("Missing prompts_path for text-conditioned backend.")
+        p_path = Path(prompts_path)
+        if not p_path.is_file():
+            raise FileNotFoundError(f"Missing prompts file: {p_path}. Run --stage prompts first.")
+        prompts = json.loads(p_path.read_text())
 
     examples = list_examples(data_dir, split=split)
     if only_ids:
@@ -1143,9 +1475,24 @@ def run_edit_pass(
         examples = [(eid, ep) for eid, ep in examples if eid in wanted]
     if limit > 0:
         examples = examples[:limit]
+    if num_shards > 1:
+        if shard_idx < 0 or shard_idx >= num_shards:
+            raise ValueError(f"Invalid shard_idx={shard_idx} for num_shards={num_shards}")
+        examples = examples[shard_idx::num_shards]
+        print(f"[edit] Shard {shard_idx}/{num_shards}: processing {len(examples)} examples on {dev}.", flush=True)
 
     evaluator = Part2Evaluator(device=dev)
-    if backend == "ipadapter":
+    if backend == "visualcloze":
+        editor = _VisualClozeEditor(
+            model_id=visualcloze_model,
+            resolution=vc_resolution,
+            device=dev,
+            quant=vc_quant,
+            dtype_mode=vc_dtype,
+            guidance_scale=vc_guidance,
+        )
+        active_model_name = f"{visualcloze_model} (quant={editor.quant}, modes={list(vc_modes)})"
+    elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
             edit_size=edit_size,
             device=dev,
@@ -1169,6 +1516,7 @@ def run_edit_pass(
         active_model_name = flow_model
 
     t0 = time.time()
+    n_run = 0
     rows = []
     for idx, (ex_id, ex_path) in enumerate(examples, 1):
         ex = load_example(ex_path)
@@ -1176,77 +1524,120 @@ def run_edit_pass(
         pinfo = prompts.get(ex_id, {})
         src_prompt = str(pinfo.get("src_prompt", "A photograph of a scene."))
         edit_prompt = str(pinfo.get("edit_prompt", src_prompt))
-        edit_type = str(pinfo.get("edit_type", "other"))
+        edit_type = str(pinfo.get("edit_type", "visualcloze" if backend == "visualcloze" else "other"))
         stats = source_edit_stats(ex["S"], ex["Sp"], ex["MS"])
 
         # Check source CLIP delta strength for anomaly guard
         delta_s = evaluator.source_delta(ex["S"], ex["Sp"], ex["MS"], cache_key=ex_id)
         ds_norm = float(np.linalg.norm(delta_s))
-        is_anomaly = use_anomaly_guard and (stats["is_weak_px"] and ds_norm < 0.20)
 
-        cand_names: List[str] = []
-        cand_imgs: List[Image.Image] = []
-
-        if not is_anomaly and mt_pred.any():
-            if use_lab_candidate:
-                cand_names.append("lab_transfer")
-                cand_imgs.append(
-                    lab_color_transfer_candidate(
-                        ex["S"], ex["Sp"], ex["MS"], ex["T"], mt_pred, feather_px=feather_px
-                    )
-                )
-
-            for k_idx, tmax in enumerate(t_max_list):
-                if backend == "ipadapter":
-                    raw_ed = editor.edit(
-                        ex["T"],
-                        mt_pred,
-                        Sp=ex["Sp"],
-                        MS=ex["MS"],
-                        edit_prompt=edit_prompt,
-                        edit_instruction=str(pinfo.get("edit_instruction", "")),
-                        observed_change=str(pinfo.get("observed_change", "")),
-                        edit_type=edit_type,
-                        num_steps=num_steps,
-                        t_max=float(tmax),
-                        seed=seed + 1000 * k_idx + idx,
-                    )
-                    tag = f"ipadapter_s{tmax:.2f}"
-                else:
-                    raw_ed = editor.edit(
-                        ex["T"],
-                        mt_pred,
-                        src_prompt=src_prompt,
-                        edit_prompt=edit_prompt,
-                        num_steps=num_steps,
-                        t_max=float(tmax),
-                        seed=seed + 1000 * k_idx + idx,
-                    )
-                    tag = f"flowedit_t{tmax:.2f}"
-                comp_ed = composite_with_background(raw_ed, ex["T"], mt_pred, feather_px=feather_px)
-                cand_names.append(tag)
-                cand_imgs.append(comp_ed)
-
-        # Best-of-K CLIP-delta reranking using our predicted mask MT_pred
-        if cand_imgs:
-            cand_scores = evaluator.score_edit_candidates(
-                ex["S"], ex["Sp"], ex["MS"], ex["T"], cand_imgs, mt_pred, cache_key=ex_id
+        # Resume support: reuse already-generated image if present on disk
+        existing_img_path = out_root / ex_id / "image.png"
+        if resume and existing_img_path.is_file():
+            best_img = Image.open(existing_img_path).convert("RGB")
+            chosen_name = "resumed"
+            best_pred_e = float(
+                _score_candidates_robust(
+                    evaluator, ex["S"], ex["Sp"], ex["MS"], ex["T"], [best_img], mt_pred,
+                    cache_key=ex_id, robust=eff_robust_rerank,
+                )[0]
             )
-            best_i = int(np.argmax(cand_scores))
-            best_pred_e = float(cand_scores[best_i])
-            if best_pred_e >= min_clip_score:
-                chosen_name = cand_names[best_i]
-                best_img = cand_imgs[best_i]
+        else:
+            n_run += 1
+            is_anomaly = use_anomaly_guard and (stats["is_weak_px"] and ds_norm < 0.20)
+            comp_mask = dilate_mask(mt_pred, radius=eff_dilate_px) if eff_dilate_px > 0 else mt_pred
+
+            cand_names: List[str] = []
+            cand_imgs: List[Image.Image] = []
+
+            if not is_anomaly and mt_pred.any():
+                if use_lab_candidate:
+                    cand_names.append("lab_transfer")
+                    cand_imgs.append(
+                        lab_color_transfer_candidate(
+                            ex["S"], ex["Sp"], ex["MS"], ex["T"], comp_mask, feather_px=feather_px
+                        )
+                    )
+
+                if backend == "visualcloze":
+                    for k_idx, mode in enumerate(vc_modes):
+                        raw_ed = editor.edit(
+                            S=ex["S"],
+                            Sp=ex["Sp"],
+                            MS=ex["MS"],
+                            T=ex["T"],
+                            MT_pred=mt_pred,
+                            mode=str(mode),
+                            num_steps=num_steps,
+                            guidance_scale=vc_guidance,
+                            seed=seed + 1000 * k_idx + idx,
+                            mask_dilate_px=eff_dilate_px,
+                        )
+                        if raw_ed is None:
+                            continue
+                        comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
+                        cand_names.append(f"vc_{mode}")
+                        cand_imgs.append(comp_ed)
+                else:
+                    for k_idx, tmax in enumerate(t_max_list):
+                        if backend == "ipadapter":
+                            raw_ed = editor.edit(
+                                ex["T"],
+                                mt_pred,
+                                Sp=ex["Sp"],
+                                MS=ex["MS"],
+                                edit_prompt=edit_prompt,
+                                edit_instruction=str(pinfo.get("edit_instruction", "")),
+                                observed_change=str(pinfo.get("observed_change", "")),
+                                edit_type=edit_type,
+                                num_steps=num_steps,
+                                t_max=float(tmax),
+                                seed=seed + 1000 * k_idx + idx,
+                            )
+                            tag = f"ipadapter_s{tmax:.2f}"
+                        else:
+                            raw_ed = editor.edit(
+                                ex["T"],
+                                mt_pred,
+                                src_prompt=src_prompt,
+                                edit_prompt=edit_prompt,
+                                num_steps=num_steps,
+                                t_max=float(tmax),
+                                seed=seed + 1000 * k_idx + idx,
+                            )
+                            tag = f"flowedit_t{tmax:.2f}"
+                        comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
+                        cand_names.append(tag)
+                        cand_imgs.append(comp_ed)
+
+            # Best-of-K CLIP-delta reranking (with optional mask-jitter robustness)
+            if cand_imgs:
+                cand_scores = _score_candidates_robust(
+                    evaluator,
+                    ex["S"],
+                    ex["Sp"],
+                    ex["MS"],
+                    ex["T"],
+                    cand_imgs,
+                    mt_pred,
+                    cache_key=ex_id,
+                    robust=eff_robust_rerank,
+                )
+                best_i = int(np.argmax(cand_scores))
+                best_pred_e = float(cand_scores[best_i])
+                if best_pred_e >= min_clip_score:
+                    chosen_name = cand_names[best_i]
+                    best_img = cand_imgs[best_i]
+                else:
+                    chosen_name = "identity_fallback"
+                    best_img = ex["T"]
+                    best_pred_e = 0.0
             else:
-                chosen_name = "identity_fallback"
+                chosen_name = "anomaly_identity" if is_anomaly else "empty_mask_identity"
                 best_img = ex["T"]
                 best_pred_e = 0.0
-        else:
-            chosen_name = "anomaly_identity" if is_anomaly else "empty_mask_identity"
-            best_img = ex["T"]
-            best_pred_e = 0.0
 
-        save_prediction(out_root, ex_id, best_img, pred_xy[0], pred_xy[1], mask=mt_pred)
+            save_prediction(out_root, ex_id, best_img, pred_xy[0], pred_xy[1], mask=mt_pred)
 
         row: Dict[str, object] = {
             "id": ex_id,
@@ -1270,9 +1661,10 @@ def run_edit_pass(
 
         if idx % 2 == 0 or idx == len(examples):
             elapsed = time.time() - t0
+            rate = elapsed / max(1, n_run)
             extra = f" | score={row['score']:.3f} (L={row['L']:.2f} E={row['E']:.2f} B={row['B']:.2f})" if "score" in row else ""
             print(
-                f"[edit {idx}/{len(examples)}] {ex_id} -> {chosen_name} (pred_E={best_pred_e:.3f}){extra} [{elapsed/idx:.1f}s/img]",
+                f"[edit {idx}/{len(examples)}] {ex_id} -> {chosen_name} (pred_E={best_pred_e:.3f}){extra} [{rate:.1f}s/img]",
                 flush=True,
             )
 
@@ -1280,6 +1672,9 @@ def run_edit_pass(
         "split": split,
         "backend": backend,
         "model": active_model_name,
+        "mask_dilate_px": eff_dilate_px,
+        "robust_rerank": eff_robust_rerank,
+        "shard": f"{shard_idx}/{num_shards}",
         "n_examples": len(rows),
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -1292,10 +1687,11 @@ def run_edit_pass(
                 "B": round(float(np.mean([float(r["B"]) for r in rows])), 4),
             }
         )
-        print("\n=== Full Part 2 Evaluation Summary ===")
-        print(json.dumps(summary, indent=2))
+        print("\n=== Full Part 2 Evaluation Summary ===", flush=True)
+        print(json.dumps(summary, indent=2), flush=True)
 
-    (out_root / f"edit_{split}_metrics.json").write_text(
+    metrics_name = f"edit_{split}_metrics_shard{shard_idx}.json" if num_shards > 1 else f"edit_{split}_metrics.json"
+    (out_root / metrics_name).write_text(
         json.dumps({"summary": summary, "per_example": rows}, indent=2)
     )
     return summary
@@ -1433,19 +1829,31 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
     parser.add_argument("--ensemble-dirs", nargs="+", default=None, help="Saved prediction dirs to ensemble (for --stage ensemble)")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
-    parser.add_argument("--backend", choices=["flowedit", "ipadapter"], default="flowedit", help="Editing backend for Pass 2")
+    parser.add_argument("--backend", choices=["flowedit", "ipadapter", "visualcloze"], default="flowedit", help="Editing backend for Pass 2")
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
+    parser.add_argument("--visualcloze-model", default=DEFAULT_VISUALCLOZE_MODEL, help="VisualCloze HF model id (384 or 512)")
+    parser.add_argument("--vc-resolution", type=int, default=384, help="VisualCloze grid cell resolution (384 or 512)")
+    parser.add_argument("--vc-quant", choices=["auto", "nf4", "int8", "none"], default="auto", help="Quantization for VisualCloze (nf4 fits T4 & L4)")
+    parser.add_argument("--vc-dtype", choices=["auto", "bf16", "fp16"], default="auto", help="Compute dtype for VisualCloze (default bf16 avoids FLUX fp16 NaN)")
+    parser.add_argument("--vc-modes", nargs="+", choices=["3col", "2col"], default=["3col", "2col"], help="VisualCloze grid layouts to generate and rerank")
+    parser.add_argument("--vc-guidance", type=float, default=30.0, help="VisualCloze guidance scale (FLUX-Fill default: 30.0)")
     parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
     parser.add_argument("--edit-size", type=int, default=512)
-    parser.add_argument("--num-steps", type=int, default=32)
+    parser.add_argument("--num-steps", type=int, default=28)
     parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac or IP-Adapter inpaint strength")
     parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
+    parser.add_argument("--mask-dilate-px", type=int, default=None, help="Dilate composite mask by N px (default: 2 for visualcloze, 0 otherwise)")
+    parser.add_argument("--no-robust-rerank", action="store_true", help="Disable mask-jittered CLIP reranking")
     parser.add_argument("--no-lab", action="store_true", help="Disable fast Lab color-transfer candidate")
     parser.add_argument("--no-anomaly-guard", action="store_true")
     parser.add_argument("--no-cpu-offload", action="store_true", help="Keep full flow model on GPU (faster on L4/A100 if it fits)")
+    parser.add_argument("--shard-idx", type=int, default=0, help="Shard index for multi-GPU runs (e.g. Kaggle 2x T4)")
+    parser.add_argument("--num-shards", type=int, default=1, help="Total number of shards for multi-GPU runs")
+    parser.add_argument("--resume", action="store_true", help="Skip examples whose image.png already exists in out-dir")
+    parser.add_argument("--device", default=None, help="Optional explicit torch device (e.g. cuda:0, cuda:1)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=0, help="Limit examples for quick smoke test")
     args = parser.parse_args(argv)
@@ -1466,7 +1874,7 @@ def main(argv: Optional[Sequence[str]] = None):
         )
         return
 
-    if args.stage in ("all", "prompts"):
+    if args.stage in ("all", "prompts") and args.backend != "visualcloze":
         run_prompt_pass(
             data_dir=data_dir,
             split=args.split,
@@ -1475,6 +1883,7 @@ def main(argv: Optional[Sequence[str]] = None):
             vlm_model=args.vlm_model,
             limit=args.limit,
             only_ids=args.only_ids,
+            device=args.device,
             force=args.force_prompts,
         )
 
@@ -1487,17 +1896,29 @@ def main(argv: Optional[Sequence[str]] = None):
             prompts_path=prompts_path,
             backend=args.backend,
             flow_model=args.flow_model,
+            visualcloze_model=args.visualcloze_model,
+            vc_resolution=args.vc_resolution,
+            vc_quant=args.vc_quant,
+            vc_dtype=args.vc_dtype,
+            vc_modes=args.vc_modes,
+            vc_guidance=args.vc_guidance,
             ip_scale=args.ip_scale,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
             t_max_list=args.t_max,
             feather_px=args.feather_px,
+            mask_dilate_px=args.mask_dilate_px,
+            robust_rerank=False if args.no_robust_rerank else None,
             use_lab_candidate=not args.no_lab,
             use_anomaly_guard=not args.no_anomaly_guard,
             use_cpu_offload=not args.no_cpu_offload,
             seed=args.seed,
             limit=args.limit,
             only_ids=args.only_ids,
+            shard_idx=args.shard_idx,
+            num_shards=args.num_shards,
+            resume=args.resume,
+            device=args.device,
         )
 
 
