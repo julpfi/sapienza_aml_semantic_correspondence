@@ -1079,13 +1079,12 @@ class _VisualClozeEditor:
     """
 
     TASK_PROMPT_3COL = (
-        "Each row shows a local image editing task where [IMAGE2] is a binary white-on-black mask "
-        "indicating the exact region to modify in [IMAGE1], resulting in [IMAGE3] with only the "
-        "masked region edited to match the demonstrated change while preserving everything else."
+        "Each row shows local image editing: [IMAGE2] is a white mask on black marking the "
+        "region to edit in [IMAGE1], producing [IMAGE3] with only that region changed."
     )
     TASK_PROMPT_2COL = (
-        "Each row shows an image editing task that transforms [IMAGE1] into [IMAGE2] by applying "
-        "the exact same local edit to the corresponding object part while keeping the rest of the scene unchanged."
+        "Each row shows an image edit from [IMAGE1] to [IMAGE2], applying the same local "
+        "modification to the corresponding part while keeping the rest unchanged."
     )
 
     def __init__(
@@ -1236,11 +1235,82 @@ class _VisualClozeEditor:
             except Exception:
                 pass
 
+        # Pre-encode our two fixed grid task prompts ONCE, then unload T5-XXL (~2.8 GB)
+        # and CLIP-L (~0.25 GB) completely from VRAM so 3-column 384 grids fit comfortably on 15 GB T4.
+        self._prompt_cache: Dict[str, tuple] = {}
+        self._active_mode: str = "3col"
         if is_cuda:
-            alloc_gb = torch.cuda.memory_allocated(torch.device(device)) / (1024.0 ** 3)
-            print(f"[edit/visualcloze] Ready! GPU allocated: {alloc_gb:.2f} GB", flush=True)
+            target_dev = torch.device(f"cuda:{dev_idx}")
+            self._precompute_and_unload_text_encoders(target_dev)
+            if "text_encoder_2" in locals():
+                del text_encoder_2
+            gc.collect()
+            torch.cuda.empty_cache()
+            alloc_gb = torch.cuda.memory_allocated(target_dev) / (1024.0 ** 3)
+            print(f"[edit/visualcloze] Ready (text encoders unloaded)! GPU allocated: {alloc_gb:.2f} GB", flush=True)
         else:
             print("[edit/visualcloze] Ready (CPU)!", flush=True)
+
+    def _precompute_and_unload_text_encoders(self, target_dev) -> None:
+        """Capture exact VisualCloze prompt embeddings for 3col & 2col, then drop T5-XXL + CLIP-L."""
+        import torch
+
+        class _CapturedPrompt(Exception):
+            pass
+
+        orig_encode = self.pipe.encode_prompt
+        dummy = Image.new("RGB", (64, 64), (128, 128, 128))
+        mode_specs = [
+            ("3col", [[dummy, dummy, dummy], [dummy, dummy, None]], self.TASK_PROMPT_3COL),
+            ("2col", [[dummy, dummy], [dummy, None]], self.TASK_PROMPT_2COL),
+        ]
+
+        def _capture_encode(*args, **kwargs):
+            res = orig_encode(*args, **kwargs)
+            if isinstance(res, tuple):
+                self._prompt_cache[self._active_mode] = tuple(
+                    t.detach().cpu() if hasattr(t, "detach") else t for t in res
+                )
+            else:
+                self._prompt_cache[self._active_mode] = (
+                    res.detach().cpu() if hasattr(res, "detach") else res,
+                )
+            raise _CapturedPrompt()
+
+        self.pipe.encode_prompt = _capture_encode
+        try:
+            with torch.inference_mode():
+                for mode, grid, tprompt in mode_specs:
+                    self._active_mode = mode
+                    try:
+                        self.pipe(
+                            task_prompt=tprompt,
+                            content_prompt=None,
+                            image=grid,
+                            guidance_scale=self.guidance_scale,
+                            num_inference_steps=1,
+                            max_sequence_length=512,
+                        )
+                    except _CapturedPrompt:
+                        pass
+        finally:
+            if len(self._prompt_cache) == len(mode_specs):
+                # Free T5-XXL + CLIP-L from VRAM (~3.1 GB) and serve cached embeddings
+                self.pipe.register_modules(text_encoder=None, text_encoder_2=None)
+                gc.collect()
+                torch.cuda.empty_cache()
+
+                def _cached_encode(*args, **kwargs):
+                    cached = self._prompt_cache[self._active_mode]
+                    moved = tuple(
+                        t.to(device=target_dev) if hasattr(t, "to") else t for t in cached
+                    )
+                    return moved if len(moved) > 1 else moved[0]
+
+                self.pipe.encode_prompt = _cached_encode
+            else:
+                # Fallback: restore original encoder if capture did not trigger
+                self.pipe.encode_prompt = orig_encode
 
     @staticmethod
     def _mask_to_rgb(mask_bool: np.ndarray) -> Image.Image:
@@ -1311,6 +1381,7 @@ class _VisualClozeEditor:
 
         gs = float(guidance_scale if guidance_scale is not None else self.guidance_scale)
         gen = torch.Generator("cpu").manual_seed(int(seed))
+        self._active_mode = "2col" if mode == "2col" else "3col"
 
         with torch.inference_mode():
             out = self.pipe(
@@ -1324,6 +1395,9 @@ class _VisualClozeEditor:
             )
 
         gen_img = self._unwrap_pil(out.images)
+        del out
+        if self.device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if not self._is_valid_image(gen_img):
             print(f"[edit/visualcloze] WARNING: invalid/constant output for mode={mode}, seed={seed}; skipping.", flush=True)
             return None
