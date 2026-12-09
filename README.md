@@ -17,6 +17,7 @@ part1/                 Trained Part 1 encoder, loaded from W&B (inference only)
 part2/                 Part 2 pipeline
   localize.py          Stage 1: MS -> MT_pred + point (Part 1 encoder features + SAM 2.1)
   edit.py              Stage 2: edit T inside MT_pred (FlowEdit SD3.5, IP-Adapter SDXL, VisualCloze, FLUX Kontext / Fill+Redux)
+  latent_diff.py       Backend latent_diff: S->S' edit as SD3.5 VAE latent difference, aligned to T, flow-refined
   metric.py            Local copy of the official metric, submission builder and validator
   finetune.py          PLACEHOLDER for fine-tuning, with the W&B logging every training run must use
 src/config.py          Runtime paths (local / Colab / Kaggle) and the W&B project

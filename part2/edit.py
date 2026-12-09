@@ -2394,6 +2394,8 @@ def run_edit_pass(
     ff_guidance: float = 30.0,
     use_vlm: bool = True,
     ip_scale: float = 0.70,
+    ld_scales: Sequence[float] = (1.0, 1.4),
+    ld_strengths: Sequence[float] = (0.0, 0.15, 0.3),
     edit_size: int = 512,
     num_steps: int = 32,
     t_max_list: Sequence[float] = (0.65, 0.85),
@@ -2412,7 +2414,7 @@ def run_edit_pass(
     resume: bool = False,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: FLUX.1-Fill+Redux, FLUX.1-Kontext, VisualCloze, Masked FlowEdit, or IP-Adapter + CLIP reranking."""
+    """Pass 2: FLUX.1-Fill+Redux, FLUX.1-Kontext, VisualCloze, Masked FlowEdit, IP-Adapter or latent_diff + CLIP reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -2551,6 +2553,11 @@ def run_edit_pass(
             f"{ff_model} + {redux_model} (size={editor.edit_size}, quant={editor.quant}, "
             f"redux_scale={redux_scale}, vlm={bool(use_vlm and prompts)})"
         )
+    elif backend == "latent_diff":
+        from part2.latent_diff import LatentDiffEditor
+
+        editor = LatentDiffEditor(model_id=flow_model, edit_size=edit_size, device=dev)
+        active_model_name = f"{flow_model} latent_diff (scales={list(ld_scales)}, strengths={list(ld_strengths)})"
     elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
             edit_size=edit_size,
@@ -2698,6 +2705,23 @@ def run_edit_pass(
                         )
                         tag = f"ff_{fmode}_s{k_idx}" if ff_modes.count(fmode) > 1 else f"ff_{fmode}"
                         cand_names.append(tag)
+                        cand_imgs.append(comp_ed)
+                elif backend == "latent_diff":
+                    # Latents are encoded and aligned once; each (scale, strength) pair is one candidate.
+                    ld_state = editor.prepare(ex["S"], ex["Sp"], ex["MS"], ex["T"], mt_pred)
+                    ld_pairs = [(sc, st) for sc in ld_scales for st in ld_strengths] if ld_state is not None else []
+                    for k_idx, (ld_scale, ld_strength) in enumerate(ld_pairs):
+                        raw_ed = editor.render(
+                            ld_state,
+                            scale=float(ld_scale),
+                            strength=float(ld_strength),
+                            num_steps=num_steps,
+                            seed=seed + 1000 * k_idx + idx,
+                        )
+                        comp_ed = composite_with_background(
+                            raw_ed, ex["T"], mt_pred, feather_px=feather_px, outward_px=eff_dilate_px
+                        )
+                        cand_names.append(f"ld_x{float(ld_scale):.1f}_r{float(ld_strength):.2f}")
                         cand_imgs.append(comp_ed)
                 else:
                     for k_idx, tmax in enumerate(t_max_list):
@@ -2961,14 +2985,14 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
     parser.add_argument(
         "--backend",
-        choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext", "flux_fill_redux"],
+        choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext", "flux_fill_redux", "latent_diff"],
         default="flowedit",
         help="Editing backend for Pass 2",
     )
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--vlm-source-only", action="store_true", help="Restrict VLM to (S, Sp, MS) only (never shows T; 100%% Slide-13 compliant)")
     parser.add_argument("--no-vlm", action="store_true", help="Skip VLM pass for flux_fill_redux (pure SigLIP Redux visual + pixel removal)")
-    parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
+    parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id (latent_diff: SD3/SD3.5 only)")
     parser.add_argument("--visualcloze-model", default=DEFAULT_VISUALCLOZE_MODEL, help="VisualCloze HF model id (384 or 512)")
     parser.add_argument("--vc-resolution", type=int, default=384, help="VisualCloze/Kontext grid cell resolution (384 or 512)")
     parser.add_argument("--vc-quant", choices=["auto", "nf4", "int8", "none"], default="auto", help="Quantization for FLUX/VisualCloze (nf4 fits T4 & L4)")
@@ -2984,6 +3008,11 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--redux-scale", type=float, default=1.0, help="FLUX.1-Redux visual embedding strength (default: 1.0)")
     parser.add_argument("--ff-guidance", type=float, default=30.0, help="FLUX.1-Fill guidance scale (default: 30.0)")
     parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
+    parser.add_argument("--ld-scales", type=float, nargs="+", default=[1.0, 1.4],
+                        help="latent_diff: multipliers of the transferred latent edit (one candidate per scale x strength)")
+    parser.add_argument("--ld-strengths", type=float, nargs="+", default=[0.0, 0.15, 0.3],
+                        help="latent_diff: refinement start as step fraction; SD3.5's shifted schedule makes 0.15 / 0.3 / 0.5 "
+                             "a noise level of about 0.3 / 0.52 / 0.74 (0 = decode the pasted latent only)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=28)
     parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac or IP-Adapter inpaint strength")
@@ -3072,6 +3101,8 @@ def main(argv: Optional[Sequence[str]] = None):
             ff_guidance=args.ff_guidance,
             use_vlm=not args.no_vlm,
             ip_scale=args.ip_scale,
+            ld_scales=args.ld_scales,
+            ld_strengths=args.ld_strengths,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
             t_max_list=args.t_max,
