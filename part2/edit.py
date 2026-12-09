@@ -2056,6 +2056,8 @@ class _FluxFillReduxEditor:
         # --- Step 2: Pre-encode all S'[clean(MS)] visual crops via FLUX.1-Redux-dev (~1.6 GB), then unload ---
         self._vis_cache: Dict[str, Tuple[object, object]] = {}
         self._hyb_cache: Dict[str, Tuple[object, object]] = {}
+        self._hyb_soft_cache: Dict[str, Tuple[object, object]] = {}
+        self._txt_cache: Dict[str, Tuple[object, object]] = {}
         if redux_items:
             print(
                 f"[edit/flux_fill_redux] Step 2/3: Pre-encoding {len(redux_items)} S'[MS] crops with {redux_model}...",
@@ -2085,20 +2087,26 @@ class _FluxFillReduxEditor:
                     ps = str(p_str).strip()
                     if use_text_prompts and ps and ps in txt_cache:
                         # NOTE: FluxPriorReduxPipeline silently OVERWRITES passed prompt_embeds with zeros
-                        # when its text encoders are not loaded, so we build the hybrid manually:
-                        # Redux output = cat([zeros(512 text tokens), image_tokens]) * scale, pooled = zeros.
-                        # Hybrid = cat([T5 text tokens, image_tokens]), pooled = CLIP text pooled.
+                        # when its text encoders are not loaded, so we build hybrid & text modes manually:
+                        #   - text:       pure (S, S')-only T5 + CLIP embeddings (zero source-domain leakage)
+                        #   - redux_soft: T5 (1.0) + SigLIP image tokens (0.45) — guides hue/texture without copying S's domain
+                        #   - redux_hyb:  T5 (1.0) + SigLIP image tokens (1.0)  — strongest pattern/material transfer
                         t_pe_cpu, t_pool_cpu = txt_cache[ps]
+                        t_pe_cast = t_pe_cpu.to(dtype=vis_pe.dtype)
+                        t_pool_cast = t_pool_cpu.to(dtype=vis_pool.dtype)
+                        self._txt_cache[ex_id] = (t_pe_cast, t_pool_cast)
+
                         n_txt = int(t_pe_cpu.shape[1])
                         n_img = int(vis_pe.shape[1]) - 512
                         img_tok = vis_pe[:, -n_img:, :] if n_img > 0 else vis_pe
-                        hyb_pe = torch.cat(
-                            [t_pe_cpu.to(dtype=vis_pe.dtype) * self.redux_scale, img_tok], dim=1
-                        )
-                        hyb_pool = t_pool_cpu.to(dtype=vis_pool.dtype) * self.redux_scale
-                        if n_txt <= 0:
-                            hyb_pe, hyb_pool = vis_pe, vis_pool
-                        self._hyb_cache[ex_id] = (hyb_pe, hyb_pool)
+                        if n_txt > 0:
+                            hyb_pe = torch.cat([t_pe_cast, img_tok], dim=1)
+                            hyb_soft_pe = torch.cat([t_pe_cast, img_tok * 0.45], dim=1)
+                            self._hyb_cache[ex_id] = (hyb_pe, t_pool_cast)
+                            self._hyb_soft_cache[ex_id] = (hyb_soft_pe, t_pool_cast)
+                        else:
+                            self._hyb_cache[ex_id] = (vis_pe, vis_pool)
+                            self._hyb_soft_cache[ex_id] = (vis_pe, vis_pool)
 
             del redux_pipe
             gc.collect()
@@ -2174,6 +2182,10 @@ class _FluxFillReduxEditor:
     def _select_embeds(self, ex_id: str, mode: str):
         if mode == "removal":
             pe, pool = self._rem_embeds
+        elif mode == "text" and ex_id in self._txt_cache:
+            pe, pool = self._txt_cache[ex_id]
+        elif mode == "redux_soft" and ex_id in self._hyb_soft_cache:
+            pe, pool = self._hyb_soft_cache[ex_id]
         elif mode == "redux_hyb" and ex_id in self._hyb_cache:
             pe, pool = self._hyb_cache[ex_id]
         elif ex_id in self._vis_cache:
@@ -2676,11 +2688,20 @@ def run_edit_pass(
                     px_rem = is_pixel_removal_candidate(ex["S"], ex["Sp"], ex["MS"])
                     is_rem = (str(edit_type).lower() == "removal") or px_rem
                     if is_rem:
-                        ff_modes = ["removal", "redux_vis"]
+                        ff_modes = ["removal", "redux_soft" if ex_id in editor._hyb_soft_cache else "redux_vis"]
                     elif ex_id in editor._hyb_cache:
-                        ff_modes = ["redux_vis", "redux_hyb"]
+                        # 3 complementary diffusion conditionings from one single FLUX.1-Fill-dev model:
+                        #   redux_hyb (1.0 visual + 1.0 text), redux_soft (0.45 visual + 1.0 text), text (pure text)
+                        ff_modes = ["redux_hyb", "redux_soft", "text"]
                     else:
                         ff_modes = ["redux_vis", "redux_vis"]
+
+                    # Adaptive compositing: zero inward feather on tiny <3% masks (avoids shrinking |dT|),
+                    # and zero outward dilation on huge >25% masks (protects B when mask is large/uncertain).
+                    mt_frac = float(mt_pred.mean())
+                    ff_feather = 0.0 if mt_frac < 0.03 else feather_px
+                    ff_outward = 0 if mt_frac > 0.25 else eff_dilate_px
+
                     for k_idx, fmode in enumerate(ff_modes):
                         raw_ed = editor.edit(
                             ex_id=ex_id,
@@ -2694,7 +2715,7 @@ def run_edit_pass(
                         if raw_ed is None:
                             continue
                         comp_ed = composite_with_background(
-                            raw_ed, ex["T"], mt_pred, feather_px=feather_px, outward_px=eff_dilate_px
+                            raw_ed, ex["T"], mt_pred, feather_px=ff_feather, outward_px=ff_outward
                         )
                         tag = f"ff_{fmode}_s{k_idx}" if ff_modes.count(fmode) > 1 else f"ff_{fmode}"
                         cand_names.append(tag)
