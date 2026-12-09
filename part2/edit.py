@@ -41,6 +41,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from part2.metric import (
     IMAGE_SIZE,
     Part2Evaluator,
+    clean_source_mask,
     composite_with_background,
     dilate_mask,
     list_examples,
@@ -57,6 +58,30 @@ DEFAULT_IPADAPTER_BASE = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 DEFAULT_IPADAPTER_REPO = "h94/IP-Adapter"
 DEFAULT_VISUALCLOZE_MODEL = "VisualCloze/VisualClozePipeline-384"
 DEFAULT_FLUX_KONTEXT_MODEL = "black-forest-labs/FLUX.1-Kontext-dev"
+DEFAULT_FLUX_FILL_MODEL = "black-forest-labs/FLUX.1-Fill-dev"
+DEFAULT_FLUX_REDUX_MODEL = "black-forest-labs/FLUX.1-Redux-dev"
+
+BENCH8_HALF1_IDS = (
+    "example_002",
+    "example_003",
+    "example_004",
+    "example_005",
+    "example_007",
+    "example_009",
+    "example_010",
+    "example_012",
+)
+BENCH8_HALF2_IDS = (
+    "example_102",
+    "example_105",
+    "example_121",
+    "example_128",
+    "example_139",
+    "example_147",
+    "example_169",
+    "example_182",
+)
+BENCH16_STRATIFIED_IDS = BENCH8_HALF1_IDS + BENCH8_HALF2_IDS
 
 
 def _erode_mask(mask_bool: np.ndarray, radius: int = 2) -> np.ndarray:
@@ -109,10 +134,12 @@ def source_edit_stats(
     MS: np.ndarray,
     weak_px_thresh: float = 9.0,
 ) -> Dict[str, float | bool]:
-    """Measure pixel-level edit strength inside/outside MS to detect weak/corrupted demos."""
+    """Measure pixel-level edit strength inside/outside cleaned MS to detect weak/corrupted demos."""
     s = np.asarray(S.convert("RGB"), dtype=np.float32)
     sp = np.asarray(Sp.convert("RGB"), dtype=np.float32)
-    ms = np.asarray(MS, dtype=bool)
+    ms = clean_source_mask(MS)
+    if not ms.any():
+        ms = np.asarray(MS, dtype=bool)
     diff = np.abs(sp - s).mean(axis=-1)
     in_diff = float(diff[ms].mean()) if ms.any() else 0.0
     out_diff = float(diff[~ms].mean()) if (~ms).any() else 0.0
@@ -123,6 +150,86 @@ def source_edit_stats(
         "ms_pct": ms_pct,
         "is_weak_px": bool(in_diff < weak_px_thresh),
     }
+
+
+def is_pixel_removal_candidate(
+    S: Image.Image,
+    Sp: Image.Image,
+    MS: np.ndarray,
+) -> bool:
+    """Pure pixel heuristic detecting likely object removals (Sp[MS] blends into surrounding ring)."""
+    s = np.asarray(S.convert("RGB"), dtype=np.float32)
+    sp = np.asarray(Sp.convert("RGB"), dtype=np.float32)
+    m = clean_source_mask(MS)
+    if not m.any():
+        return False
+    in_diff = float(np.abs(sp - s).mean(axis=-1)[m].mean())
+    if in_diff < 18.0:
+        return False
+    ring = dilate_mask(m, radius=7) & ~dilate_mask(m, radius=1)
+    if int(ring.sum()) < 20:
+        return False
+    ring_mu = sp[ring].mean(axis=0)
+    s_dist = float(np.linalg.norm(s[m].mean(axis=0) - ring_mu))
+    sp_dist = float(np.linalg.norm(sp[m].mean(axis=0) - ring_mu))
+    # Also check internal texture variance drop (object replaced by smoother sky/wall/table)
+    s_std = float(s[m].std(axis=0).mean())
+    sp_std = float(sp[m].std(axis=0).mean())
+    converged_to_ring = sp_dist < 28.0 and sp_dist < 0.58 * max(s_dist, 1e-3)
+    texture_flattened = sp_std < 0.55 * max(s_std, 1e-3) and sp_dist < 38.0
+    return bool(converged_to_ring or texture_flattened)
+
+
+def smart_reference_crop(
+    Sp: Image.Image,
+    MS: np.ndarray,
+    S: Optional[Image.Image] = None,
+    pad_frac: float = 0.12,
+    min_side: int = 48,
+) -> Image.Image:
+    """Clean visual reference crop of S'[clean(MS)] on neutral gray 128 for Redux / IP-Adapter.
+
+    Strips the 1px MS border bug and, when a multi-component mask is sparse inside its bounding box
+    (e.g. two thin suit lapels or two distant eyes leaving >78% gray fill), focuses on the component
+    with the highest edit energy so SigLIP / CLIP sees a crisp, high-fill visual patch.
+    """
+    from part2.localize import connected_components
+
+    m = clean_source_mask(MS)
+    if not m.any():
+        m = np.asarray(MS, dtype=bool)
+    sp_arr = np.asarray(Sp.convert("RGB")).copy()
+    focus_mask = m
+
+    ys, xs = np.nonzero(m)
+    if len(xs) > 0:
+        bw = int(xs.max()) - int(xs.min()) + 1
+        bh = int(ys.max()) - int(ys.min()) + 1
+        fill_ratio = float(m.sum()) / float(max(1, bw * bh))
+        labels, n_cc = connected_components(m)
+        if n_cc > 1 and fill_ratio < 0.22:
+            diff_map = (
+                np.abs(sp_arr.astype(np.float32) - np.asarray(S.convert("RGB"), dtype=np.float32)).mean(axis=-1)
+                if S is not None
+                else np.ones_like(m, dtype=np.float32)
+            )
+            best_c = None
+            best_energy = -1.0
+            for cid in range(1, n_cc + 1):
+                cm = labels == cid
+                if int(cm.sum()) < 12:
+                    continue
+                energy = float(diff_map[cm].sum())
+                if energy > best_energy:
+                    best_energy = energy
+                    best_c = cm
+            if best_c is not None:
+                focus_mask = best_c
+
+    if focus_mask.any():
+        sp_arr[~focus_mask] = 128
+    vis = Image.fromarray(sp_arr, mode="RGB")
+    return _tight_crop_square(vis, focus_mask, pad_frac=pad_frac, min_side=min_side)
 
 
 def _rgb_to_lab_approx(rgb_u8: np.ndarray) -> np.ndarray:
@@ -184,25 +291,29 @@ def lab_color_transfer_candidate(
     T: Image.Image,
     MT_pred: np.ndarray,
     feather_px: float = 1.5,
+    outward_px: int = 2,
 ) -> Image.Image:
-    """Fast non-generative CIE Lab color/luminance transfer from S[MS]->Sp[MS] onto T[MT_pred].
+    """Fast non-generative CIE Lab color/luminance transfer from S[clean(MS)]->Sp[clean(MS)] onto T[MT_pred].
 
     Serves as a zero-cost candidate in Best-of-K CLIP-delta reranking: excels on pure color/tint
     edits (e.g., eyes, beaks, clothes) and is automatically rejected by CLIP on removals/swaps.
     """
-    ms = np.asarray(MS, dtype=bool)
-    mt = np.asarray(MT_pred, dtype=bool)
-    if not ms.any() or not mt.any():
+    ms = clean_source_mask(MS)
+    if not ms.any():
+        ms = np.asarray(MS, dtype=bool)
+    mt_core = np.asarray(MT_pred, dtype=bool)
+    if not ms.any() or not mt_core.any():
         return T.convert("RGB").copy()
 
+    mt_work = dilate_mask(mt_core, radius=outward_px) if outward_px > 0 else mt_core
     s_lab = _rgb_to_lab_approx(np.asarray(S.convert("RGB")))
     sp_lab = _rgb_to_lab_approx(np.asarray(Sp.convert("RGB")))
     t_lab = _rgb_to_lab_approx(np.asarray(T.convert("RGB")))
 
-    # Mean shift + relative scale in Lab inside MS
+    # Mean shift + relative scale in Lab inside cleaned MS and core MT_pred
     s_mu, s_std = s_lab[ms].mean(axis=0), np.maximum(s_lab[ms].std(axis=0), 3.0)
     sp_mu, sp_std = sp_lab[ms].mean(axis=0), np.maximum(sp_lab[ms].std(axis=0), 3.0)
-    t_mu = t_lab[mt].mean(axis=0)
+    t_mu = t_lab[mt_core].mean(axis=0)
 
     # Apply the delta mean (and clamped contrast ratio) while anchoring chroma to Sp[MS]
     delta_mu = sp_mu - s_mu
@@ -210,14 +321,14 @@ def lab_color_transfer_candidate(
 
     out_lab = t_lab.copy()
     # Keep target luminance texture (L*) shifted by delta_L, blend chroma (a*, b*) toward Sp[MS]
-    t_region = t_lab[mt]
+    t_region = t_lab[mt_work]
     new_L = np.clip((t_region[:, 0] - t_mu[0]) * scale[0] + t_mu[0] + delta_mu[0], 0.0, 100.0)
     new_a = np.clip((t_region[:, 1] - t_mu[1]) * scale[1] + 0.5 * (t_mu[1] + delta_mu[1]) + 0.5 * sp_mu[1], -128.0, 127.0)
     new_b = np.clip((t_region[:, 2] - t_mu[2]) * scale[2] + 0.5 * (t_mu[2] + delta_mu[2]) + 0.5 * sp_mu[2], -128.0, 127.0)
-    out_lab[mt] = np.stack([new_L, new_a, new_b], axis=-1)
+    out_lab[mt_work] = np.stack([new_L, new_a, new_b], axis=-1)
 
     raw_rgb = Image.fromarray(_lab_to_rgb_approx(out_lab), mode="RGB")
-    return composite_with_background(raw_rgb, T, mt, feather_px=feather_px)
+    return composite_with_background(raw_rgb, T, mt_core, feather_px=feather_px, outward_px=outward_px)
 
 
 def _draw_mask_outline(img: Image.Image, mask: np.ndarray, color: Tuple[int, int, int]) -> Image.Image:
@@ -270,13 +381,16 @@ def make_vlm_inputs(
     MT_pred: np.ndarray,
 ) -> List[Image.Image]:
     """Build 4 clean images for Qwen2.5-VL without colored outlines that confuse captioning:
-    [0] BEFORE crop of S around MS
-    [1] AFTER  crop of S' around MS
+    [0] BEFORE crop of S around cleaned MS
+    [1] AFTER  crop of S' around cleaned MS
     [2] Full clean Target image T
     [3] Target region crop of T around MT_pred
     """
-    s_crop = _masked_context_crop(S, MS, pad_frac=0.45, min_side=88, dim_outside=0.40)
-    sp_crop = _masked_context_crop(Sp, MS, pad_frac=0.45, min_side=88, dim_outside=0.40)
+    ms_clean = clean_source_mask(MS)
+    if not ms_clean.any():
+        ms_clean = np.asarray(MS, dtype=bool)
+    s_crop = _masked_context_crop(S, ms_clean, pad_frac=0.45, min_side=88, dim_outside=0.40)
+    sp_crop = _masked_context_crop(Sp, ms_clean, pad_frac=0.45, min_side=88, dim_outside=0.40)
     t_full = T.convert("RGB")
     t_crop = _masked_context_crop(T, MT_pred, pad_frac=0.45, min_side=88, dim_outside=0.40)
     return [s_crop, sp_crop, t_full, t_crop]
@@ -1054,14 +1168,9 @@ class _IpAdapterInpaintEditor:
         print("[edit/ipadapter] IP-Adapter-Plus + SDXL-Inpainting ready!", flush=True)
 
     @staticmethod
-    def _reference_crop(Sp: Image.Image, MS: np.ndarray) -> Image.Image:
-        """Tight clean crop of S'[MS] on neutral gray so IP-Adapter sees ONLY the edited part."""
-        arr = np.asarray(Sp.convert("RGB")).copy()
-        m = np.asarray(MS, dtype=bool)
-        if m.any():
-            arr[~m] = 128
-        vis = Image.fromarray(arr, mode="RGB")
-        return _tight_crop_square(vis, m, pad_frac=0.12, min_side=48)
+    def _reference_crop(Sp: Image.Image, MS: np.ndarray, S: Optional[Image.Image] = None) -> Image.Image:
+        """Tight clean crop of S'[clean(MS)] on neutral gray so IP-Adapter sees ONLY the edited part."""
+        return smart_reference_crop(Sp, MS, S=S, pad_frac=0.12, min_side=48)
 
     def edit(
         self,
@@ -1410,14 +1519,16 @@ class _VisualClozeEditor:
     ) -> Optional[Image.Image]:
         import torch
 
-        ms_bool = np.asarray(MS, dtype=bool)
+        ms_bool = clean_source_mask(MS)
+        if not ms_bool.any():
+            ms_bool = np.asarray(MS, dtype=bool)
         mt_bool = np.asarray(MT_pred, dtype=bool)
         ms_vis_mask = dilate_mask(ms_bool, radius=mask_dilate_px) if mask_dilate_px > 0 else ms_bool
         mt_vis_mask = dilate_mask(mt_bool, radius=mask_dilate_px) if mask_dilate_px > 0 else mt_bool
 
-        # Paired Zoom-Crop for small masks (<12% image area) so tiny parts get ~100 DiT tokens
-        crop_s = _MaskedFlowEditor._small_mask_crop_box(ms_bool, max_area_frac=0.12)
-        crop_t = _MaskedFlowEditor._small_mask_crop_box(mt_bool, max_area_frac=0.12)
+        # Paired tight Zoom-Crop (min_side=64 + cleaned MS!) so tiny & multi-component parts match scales across rows
+        crop_s = _FluxKontextEditor._tight_crop_box(ms_bool, max_area_frac=0.15, min_side=64)
+        crop_t = _FluxKontextEditor._tight_crop_box(mt_bool, max_area_frac=0.15, min_side=64)
 
         S_rgb = S.convert("RGB")
         Sp_rgb = Sp.convert("RGB")
@@ -1700,7 +1811,9 @@ class _FluxKontextEditor:
         S_rgb = S.convert("RGB")
         Sp_rgb = Sp.convert("RGB")
         T_rgb = T.convert("RGB")
-        ms_bool = np.asarray(MS, dtype=bool)
+        ms_bool = clean_source_mask(MS)
+        if not ms_bool.any():
+            ms_bool = np.asarray(MS, dtype=bool)
         mt_bool = np.asarray(MT_pred, dtype=bool)
 
         crop_t = self._tight_crop_box(mt_bool, max_area_frac=0.15, min_side=64)
@@ -1780,6 +1893,353 @@ class _FluxKontextEditor:
 
         if not _VisualClozeEditor._is_valid_image(gen_img):
             print(f"[edit/flux_kontext] WARNING: invalid/constant output for mode={mode}, seed={seed}; skipping.", flush=True)
+            return None
+
+        if crop_t is not None:
+            x0, y0, x1, y1 = crop_t
+            full = T_rgb.copy()
+            patch = gen_img.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
+            full.paste(patch, (x0, y0))
+            return full
+        return gen_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+
+
+class _FluxFillReduxEditor:
+    """Mask-exact FLUX.1-Fill-dev + FLUX.1-Redux-dev editor for removals, object swaps, cartoons & bold textures.
+
+    Solves the two regimes where structure-preserving editors (Kontext / FlowEdit) bottleneck on E:
+      1. Family 2 (Removals ~28%): 100% erases T[MT_pred] and inpaints seamless surrounding background (Redux OFF).
+      2. Family 3 (Whole-object / 2D-cartoon / complex pattern replacements ~32%+): feeds the clean visual crop
+         S'[clean(MS)] through SigLIP + FLUX.1-Redux-dev (pure visual + optional source-only VLM hybrid) directly
+         into FLUX.1-Fill-dev inside MT_pred.
+
+    Precomputes all text & Redux visual embeddings upfront and unloads T5-XXL, CLIP-L, and SigLIP/Redux completely
+    before loading the 4-bit NF4 FLUX.1-Fill transformer (~5.9 GB VRAM on L4 / T4).
+    """
+
+    REMOVAL_PROMPT = (
+        "clean seamless natural surrounding background texture matching the rest of the scene, "
+        "empty space, nothing in the foreground, photorealistic"
+    )
+
+    def __init__(
+        self,
+        redux_items: Sequence[Tuple[str, Image.Image, str]],
+        fill_model: str = DEFAULT_FLUX_FILL_MODEL,
+        redux_model: str = DEFAULT_FLUX_REDUX_MODEL,
+        edit_size: int = 0,
+        redux_scale: float = 1.0,
+        guidance_scale: float = 30.0,
+        use_text_prompts: bool = True,
+        device: str = "cuda",
+        quant: str = "auto",
+        dtype_mode: str = "auto",
+    ):
+        import torch
+
+        try:
+            from diffusers import (
+                BitsAndBytesConfig as DiffusersBnbConfig,
+                FluxFillPipeline,
+                FluxPriorReduxPipeline,
+                FluxTransformer2DModel,
+            )
+            from transformers import (
+                BitsAndBytesConfig as TransformersBnbConfig,
+                T5EncoderModel,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "FluxFillPipeline + FluxPriorReduxPipeline require diffusers>=0.34, transformers, accelerate, "
+                "and bitsandbytes. Install with: pip install -U diffusers transformers accelerate bitsandbytes"
+            ) from exc
+
+        self.fill_model = fill_model
+        self.redux_model = redux_model
+        self.device = device
+        self.redux_scale = float(redux_scale)
+        self.guidance_scale = float(guidance_scale)
+
+        is_cuda = device.startswith("cuda") and torch.cuda.is_available()
+        dev_idx = 0
+        cc_major = 0
+        vram_gb = 0.0
+        if is_cuda:
+            dev_idx = torch.device(device).index or 0
+            cc_major = torch.cuda.get_device_capability(dev_idx)[0]
+            vram_gb = torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0 ** 3)
+
+        if int(edit_size) > 0:
+            self.edit_size = int(edit_size)
+        else:
+            self.edit_size = 768 if (is_cuda and cc_major >= 8 and vram_gb >= 18.0) else 512
+
+        if dtype_mode == "fp16":
+            self.dtype = torch.float16
+        elif dtype_mode == "bf16":
+            self.dtype = torch.bfloat16
+        else:
+            self.dtype = torch.bfloat16 if is_cuda else torch.float32
+
+        if quant == "auto":
+            active_quant = "none" if (not is_cuda or vram_gb >= 36.0) else "nf4"
+        else:
+            active_quant = quant
+        self.quant = active_quant
+        self._target_dev = torch.device(f"cuda:{dev_idx}") if is_cuda else torch.device("cpu")
+
+        # --- Step 1: Pre-encode REMOVAL_PROMPT + unique VLM instructions with 4-bit T5-XXL & CLIP-L, then unload ---
+        unique_texts = [self.REMOVAL_PROMPT]
+        if use_text_prompts:
+            for _, _, p_str in redux_items:
+                ps = str(p_str).strip()
+                if ps and ps not in unique_texts:
+                    unique_texts.append(ps)
+
+        txt_cache: Dict[str, Tuple[object, object]] = {}
+        print(
+            f"[edit/flux_fill_redux] Step 1/3: Pre-encoding {len(unique_texts)} text prompts & unloading T5/CLIP...",
+            flush=True,
+        )
+        if is_cuda and active_quant in ("nf4", "int8"):
+            t5_q = TransformersBnbConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=self.dtype,
+            )
+            t5_enc = T5EncoderModel.from_pretrained(
+                fill_model,
+                subfolder="text_encoder_2",
+                quantization_config=t5_q,
+                torch_dtype=self.dtype,
+                device_map={"": dev_idx},
+                low_cpu_mem_usage=True,
+            )
+            te_pipe = FluxFillPipeline.from_pretrained(
+                fill_model,
+                text_encoder_2=t5_enc,
+                transformer=None,
+                vae=None,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+            if getattr(te_pipe, "text_encoder", None) is not None:
+                te_pipe.text_encoder.to(device=self._target_dev, dtype=self.dtype)
+        else:
+            te_pipe = FluxFillPipeline.from_pretrained(
+                fill_model,
+                transformer=None,
+                vae=None,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            ).to(self._target_dev)
+
+        with torch.inference_mode():
+            for p in unique_texts:
+                pe, pool, _ = te_pipe.encode_prompt(
+                    prompt=p,
+                    prompt_2=p,
+                    device=self._target_dev,
+                    max_sequence_length=512,
+                )
+                txt_cache[p] = (pe.detach().cpu(), pool.detach().cpu())
+
+        self._rem_embeds = txt_cache[self.REMOVAL_PROMPT]
+        del te_pipe
+        if "t5_enc" in locals():
+            del t5_enc
+        gc.collect()
+        if is_cuda:
+            torch.cuda.empty_cache()
+
+        # --- Step 2: Pre-encode all S'[clean(MS)] visual crops via FLUX.1-Redux-dev (~1.6 GB), then unload ---
+        self._vis_cache: Dict[str, Tuple[object, object]] = {}
+        self._hyb_cache: Dict[str, Tuple[object, object]] = {}
+        if redux_items:
+            print(
+                f"[edit/flux_fill_redux] Step 2/3: Pre-encoding {len(redux_items)} S'[MS] crops with {redux_model}...",
+                flush=True,
+            )
+            redux_pipe = FluxPriorReduxPipeline.from_pretrained(
+                redux_model,
+                text_encoder=None,
+                text_encoder_2=None,
+                tokenizer=None,
+                tokenizer_2=None,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            ).to(self._target_dev)
+
+            with torch.inference_mode():
+                for ex_id, ref_img, p_str in redux_items:
+                    out_vis = redux_pipe(
+                        image=ref_img,
+                        prompt_embeds_scale=self.redux_scale,
+                        pooled_prompt_embeds_scale=self.redux_scale,
+                    )
+                    vis_pe = out_vis.prompt_embeds.detach().cpu()
+                    vis_pool = out_vis.pooled_prompt_embeds.detach().cpu()
+                    self._vis_cache[ex_id] = (vis_pe, vis_pool)
+
+                    ps = str(p_str).strip()
+                    if use_text_prompts and ps and ps in txt_cache:
+                        t_pe_cpu, t_pool_cpu = txt_cache[ps]
+                        t_pe = t_pe_cpu.to(device=self._target_dev, dtype=self.dtype)
+                        t_pool = t_pool_cpu.to(device=self._target_dev, dtype=self.dtype)
+                        try:
+                            out_hyb = redux_pipe(
+                                image=ref_img,
+                                prompt_embeds=t_pe,
+                                pooled_prompt_embeds=t_pool,
+                                prompt_embeds_scale=self.redux_scale,
+                                pooled_prompt_embeds_scale=self.redux_scale,
+                            )
+                            hyb_pe = out_hyb.prompt_embeds.detach().cpu()
+                            hyb_pool = out_hyb.pooled_prompt_embeds.detach().cpu()
+                        except Exception:
+                            hyb_pe = torch.cat([t_pe_cpu, vis_pe], dim=1)
+                            hyb_pool = t_pool_cpu + vis_pool
+                        self._hyb_cache[ex_id] = (hyb_pe, hyb_pool)
+
+            del redux_pipe
+            gc.collect()
+            if is_cuda:
+                torch.cuda.empty_cache()
+
+        del txt_cache
+        gc.collect()
+
+        # --- Step 3: Load ONLY quantized FLUX.1-Fill-dev Transformer + VAE (~5.9 GB VRAM!) ---
+        print(
+            f"[edit/flux_fill_redux] Step 3/3: Loading {fill_model} (size={self.edit_size}, quant={active_quant}, dtype={self.dtype})...",
+            flush=True,
+        )
+        if is_cuda and active_quant in ("nf4", "int8"):
+            dit_q = (
+                DiffusersBnbConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=self.dtype,
+                )
+                if active_quant == "nf4"
+                else DiffusersBnbConfig(load_in_8bit=True)
+            )
+            transformer = FluxTransformer2DModel.from_pretrained(
+                fill_model,
+                subfolder="transformer",
+                quantization_config=dit_q,
+                torch_dtype=self.dtype,
+                device_map={"": dev_idx},
+                low_cpu_mem_usage=True,
+            )
+            self.pipe = FluxFillPipeline.from_pretrained(
+                fill_model,
+                text_encoder=None,
+                text_encoder_2=None,
+                tokenizer=None,
+                tokenizer_2=None,
+                transformer=transformer,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+            for comp in self.pipe.components.values():
+                if isinstance(comp, torch.nn.Module):
+                    if getattr(comp, "is_loaded_in_4bit", False) or getattr(comp, "is_loaded_in_8bit", False):
+                        continue
+                    comp.to(device=self._target_dev, dtype=self.dtype)
+        else:
+            self.pipe = FluxFillPipeline.from_pretrained(
+                fill_model,
+                text_encoder=None,
+                text_encoder_2=None,
+                tokenizer=None,
+                tokenizer_2=None,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            ).to(self._target_dev)
+
+        if getattr(self.pipe, "vae", None) is not None:
+            try:
+                self.pipe.vae.enable_slicing()
+                self.pipe.vae.enable_tiling()
+            except Exception:
+                pass
+
+        if is_cuda:
+            alloc_gb = torch.cuda.memory_allocated(self._target_dev) / (1024.0 ** 3)
+            print(f"[edit/flux_fill_redux] Ready (all encoders unloaded)! GPU allocated: {alloc_gb:.2f} GB", flush=True)
+        else:
+            print("[edit/flux_fill_redux] Ready (CPU)!", flush=True)
+
+    def _select_embeds(self, ex_id: str, mode: str):
+        if mode == "removal":
+            pe, pool = self._rem_embeds
+        elif mode == "redux_hyb" and ex_id in self._hyb_cache:
+            pe, pool = self._hyb_cache[ex_id]
+        elif ex_id in self._vis_cache:
+            pe, pool = self._vis_cache[ex_id]
+        else:
+            return None, None
+        return pe.to(device=self._target_dev, dtype=self.dtype), pool.to(device=self._target_dev, dtype=self.dtype)
+
+    def edit(
+        self,
+        ex_id: str,
+        T: Image.Image,
+        MT_pred: np.ndarray,
+        mode: str = "redux_vis",
+        num_steps: int = 24,
+        guidance_scale: Optional[float] = None,
+        seed: int = 42,
+    ) -> Optional[Image.Image]:
+        import torch
+
+        pe, pool = self._select_embeds(ex_id, mode)
+        if pe is None:
+            return None
+
+        T_rgb = T.convert("RGB")
+        mt_bool = np.asarray(MT_pred, dtype=bool)
+        crop_t = _FluxKontextEditor._tight_crop_box(mt_bool, max_area_frac=0.22, min_side=64)
+        if crop_t is not None:
+            x0, y0, x1, y1 = crop_t
+            work_img = T_rgb.crop(crop_t)
+            work_mask = mt_bool[y0:y1, x0:x1]
+        else:
+            work_img = T_rgb
+            work_mask = mt_bool
+
+        # Slightly wider inpaint mask on removals so old object boundary halos are 100% erased
+        dil_r = 4 if mode == "removal" else 2
+        dil_mask = dilate_mask(work_mask, radius=dil_r)
+        img_in = work_img.resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
+        mask_in = Image.fromarray(dil_mask.astype(np.uint8) * 255, mode="L").resize(
+            (self.edit_size, self.edit_size), Image.Resampling.NEAREST
+        )
+
+        gs = float(guidance_scale if guidance_scale is not None else self.guidance_scale)
+        gen = torch.Generator("cpu").manual_seed(int(seed))
+        with torch.inference_mode():
+            out = self.pipe(
+                image=img_in,
+                mask_image=mask_in,
+                prompt_embeds=pe,
+                pooled_prompt_embeds=pool,
+                height=self.edit_size,
+                width=self.edit_size,
+                guidance_scale=gs,
+                num_inference_steps=int(num_steps),
+                generator=gen,
+            )
+        gen_img = out.images[0].convert("RGB")
+        del out
+        if self.device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if not _VisualClozeEditor._is_valid_image(gen_img):
+            print(f"[edit/flux_fill_redux] WARNING: invalid/constant output for mode={mode}, seed={seed}; skipping.", flush=True)
             return None
 
         if crop_t is not None:
@@ -1882,6 +2342,36 @@ def run_prompt_pass(
     return prompts
 
 
+def _add_half_split_metrics(summary: Dict[str, object], rows: Sequence[Dict[str, object]]) -> None:
+    """Attach Half-1 (id < 99: sub-part regime) vs Half-2 (id >= 99: object/removal regime) E & score breakdowns."""
+    if not rows or "E" not in rows[0]:
+        return
+    h1 = [r for r in rows if int(str(r["id"]).split("_")[1]) < 99]
+    h2 = [r for r in rows if int(str(r["id"]).split("_")[1]) >= 99]
+    if h1:
+        summary["n_half1"] = len(h1)
+        summary["E_half1"] = round(float(np.mean([float(r["E"]) for r in h1])), 4)
+        summary["score_half1"] = round(float(np.mean([float(r["score"]) for r in h1])), 4)
+    if h2:
+        summary["n_half2"] = len(h2)
+        summary["E_half2"] = round(float(np.mean([float(r["E"]) for r in h2])), 4)
+        summary["score_half2"] = round(float(np.mean([float(r["score"]) for r in h2])), 4)
+
+
+def _resolve_preset_ids(preset: Optional[str], only_ids: Optional[Sequence[str]]) -> Optional[List[str]]:
+    if only_ids:
+        return list(only_ids)
+    if not preset or preset == "none":
+        return None
+    if preset == "bench8":
+        return list(BENCH8_HALF1_IDS)
+    if preset == "bench8_half2":
+        return list(BENCH8_HALF2_IDS)
+    if preset == "bench16":
+        return list(BENCH16_STRATIFIED_IDS)
+    raise ValueError(f"Unknown preset: {preset!r}")
+
+
 def run_edit_pass(
     data_dir: str | Path,
     split: str,
@@ -1900,6 +2390,11 @@ def run_edit_pass(
     fk_modes: Sequence[str] = ("instruct",),
     fk_guidance: float | Sequence[float] = (2.5, 4.0),
     fk_size: int = 0,
+    ff_model: str = DEFAULT_FLUX_FILL_MODEL,
+    redux_model: str = DEFAULT_FLUX_REDUX_MODEL,
+    redux_scale: float = 1.0,
+    ff_guidance: float = 30.0,
+    use_vlm: bool = True,
     ip_scale: float = 0.70,
     edit_size: int = 512,
     num_steps: int = 32,
@@ -1919,7 +2414,7 @@ def run_edit_pass(
     resume: bool = False,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: VisualCloze, FLUX.1-Kontext, Masked FlowEdit, or IP-Adapter-Plus + CLIP reranking."""
+    """Pass 2: FLUX.1-Fill+Redux, FLUX.1-Kontext, VisualCloze, Masked FlowEdit, or IP-Adapter + CLIP reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -1927,12 +2422,14 @@ def run_edit_pass(
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # Defaults tuned per backend while preserving backward compatibility
-    eff_dilate_px = int(mask_dilate_px) if mask_dilate_px is not None else (2 if backend in ("visualcloze", "flux_kontext") else 0)
-    eff_robust_rerank = bool(robust_rerank) if robust_rerank is not None else (backend in ("visualcloze", "flux_kontext"))
+    # Outward-ring radius (default 2px: 100% alpha=1.0 inside mt_pred, smooth taper inside B_i's free 3px zone!)
+    eff_dilate_px = int(mask_dilate_px) if mask_dilate_px is not None else 2
+    eff_robust_rerank = bool(robust_rerank) if robust_rerank is not None else True
 
-    needs_prompts = (backend not in ("visualcloze", "flux_kontext")) or (
-        backend == "flux_kontext" and ("instruct" in fk_modes)
+    needs_prompts = (
+        (backend in ("flowedit", "ipadapter"))
+        or (backend == "flux_kontext" and ("instruct" in fk_modes))
+        or (backend == "flux_fill_redux" and use_vlm)
     )
     prompts: Dict[str, Dict[str, object]] = {}
     if needs_prompts:
@@ -1940,8 +2437,13 @@ def run_edit_pass(
             raise FileNotFoundError("Missing prompts_path for instruction/text-conditioned backend.")
         p_path = Path(prompts_path)
         if not p_path.is_file():
-            raise FileNotFoundError(f"Missing prompts file: {p_path}. Run --stage prompts first.")
-        prompts = json.loads(p_path.read_text())
+            if backend == "flux_fill_redux":
+                print(f"[edit/flux_fill_redux] No {p_path} found; running in 100% pure-visual Redux + pixel-removal mode (zero VLM)!", flush=True)
+                use_vlm = False
+            else:
+                raise FileNotFoundError(f"Missing prompts file: {p_path}. Run --stage prompts first.")
+        else:
+            prompts = json.loads(p_path.read_text())
 
     examples = list_examples(data_dir, split=split)
     if only_ids:
@@ -2007,6 +2509,50 @@ def run_edit_pass(
             f"{fk_model} (size={editor.edit_size}, quant={editor.quant}, "
             f"modes={list(fk_modes)}, guidance={fk_scales})"
         )
+    elif backend == "flux_fill_redux":
+        redux_items: List[Tuple[str, Image.Image, str]] = []
+        non_compliant = []
+        for ex_id, ex_path in examples:
+            if resume and (out_root / ex_id / "image.png").is_file():
+                continue
+            ex_tmp = load_example(ex_path)
+            ref_crop = smart_reference_crop(ex_tmp["Sp"], ex_tmp["MS"], S=ex_tmp["S"], pad_frac=0.12, min_side=48)
+            pinfo = prompts.get(ex_id, {})
+            if use_vlm and pinfo and pinfo.get("source_only") is not True:
+                non_compliant.append(ex_id)
+            p_str = (
+                str(
+                    pinfo.get("edit_instruction")
+                    or pinfo.get("observed_change")
+                    or pinfo.get("edit_prompt")
+                    or ""
+                ).strip()
+                if use_vlm
+                else ""
+            )
+            redux_items.append((ex_id, ref_crop, p_str))
+        if non_compliant:
+            print(
+                f"[edit/flux_fill_redux] WARNING: {len(non_compliant)} cached prompts lack source_only=True "
+                f"(e.g. {non_compliant[:3]}). Re-run with --stage all or --vlm-source-only for strict Slide-13 compliance!",
+                flush=True,
+            )
+        editor = _FluxFillReduxEditor(
+            redux_items=redux_items,
+            fill_model=ff_model,
+            redux_model=redux_model,
+            edit_size=fk_size,
+            redux_scale=redux_scale,
+            guidance_scale=ff_guidance,
+            use_text_prompts=bool(use_vlm and prompts),
+            device=dev,
+            quant=vc_quant,
+            dtype_mode=vc_dtype,
+        )
+        active_model_name = (
+            f"{ff_model} + {redux_model} (size={editor.edit_size}, quant={editor.quant}, "
+            f"redux_scale={redux_scale}, vlm={bool(use_vlm and prompts)})"
+        )
     elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
             edit_size=edit_size,
@@ -2060,7 +2606,6 @@ def run_edit_pass(
         else:
             n_run += 1
             is_anomaly = use_anomaly_guard and (stats["is_weak_px"] and ds_norm < 0.20)
-            comp_mask = dilate_mask(mt_pred, radius=eff_dilate_px) if eff_dilate_px > 0 else mt_pred
 
             cand_names: List[str] = []
             cand_imgs: List[Image.Image] = []
@@ -2070,7 +2615,8 @@ def run_edit_pass(
                     cand_names.append("lab_transfer")
                     cand_imgs.append(
                         lab_color_transfer_candidate(
-                            ex["S"], ex["Sp"], ex["MS"], ex["T"], comp_mask, feather_px=feather_px
+                            ex["S"], ex["Sp"], ex["MS"], ex["T"], mt_pred,
+                            feather_px=feather_px, outward_px=eff_dilate_px,
                         )
                     )
 
@@ -2090,7 +2636,9 @@ def run_edit_pass(
                         )
                         if raw_ed is None:
                             continue
-                        comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
+                        comp_ed = composite_with_background(
+                            raw_ed, ex["T"], mt_pred, feather_px=feather_px, outward_px=eff_dilate_px
+                        )
                         cand_names.append(f"vc_{mode}")
                         cand_imgs.append(comp_ed)
                 elif backend == "flux_kontext":
@@ -2120,10 +2668,39 @@ def run_edit_pass(
                             fk_cand_idx += 1
                             if raw_ed is None:
                                 continue
-                            comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
+                            comp_ed = composite_with_background(
+                                raw_ed, ex["T"], mt_pred, feather_px=feather_px, outward_px=eff_dilate_px
+                            )
                             tag = f"fk_{mode_str}_g{g_val:.1f}" if len(scales_for_mode) > 1 else f"fk_{mode_str}"
                             cand_names.append(tag)
                             cand_imgs.append(comp_ed)
+                elif backend == "flux_fill_redux":
+                    px_rem = is_pixel_removal_candidate(ex["S"], ex["Sp"], ex["MS"])
+                    is_rem = (str(edit_type).lower() == "removal") or px_rem
+                    if is_rem:
+                        ff_modes = ["removal", "redux_vis"]
+                    elif ex_id in editor._hyb_cache:
+                        ff_modes = ["redux_vis", "redux_hyb"]
+                    else:
+                        ff_modes = ["redux_vis", "redux_vis"]
+                    for k_idx, fmode in enumerate(ff_modes):
+                        raw_ed = editor.edit(
+                            ex_id=ex_id,
+                            T=ex["T"],
+                            MT_pred=mt_pred,
+                            mode=fmode,
+                            num_steps=num_steps,
+                            guidance_scale=ff_guidance,
+                            seed=seed + 1000 * k_idx + idx,
+                        )
+                        if raw_ed is None:
+                            continue
+                        comp_ed = composite_with_background(
+                            raw_ed, ex["T"], mt_pred, feather_px=feather_px, outward_px=eff_dilate_px
+                        )
+                        tag = f"ff_{fmode}_s{k_idx}" if ff_modes.count(fmode) > 1 else f"ff_{fmode}"
+                        cand_names.append(tag)
+                        cand_imgs.append(comp_ed)
                 else:
                     for k_idx, tmax in enumerate(t_max_list):
                         if backend == "ipadapter":
@@ -2152,7 +2729,9 @@ def run_edit_pass(
                                 seed=seed + 1000 * k_idx + idx,
                             )
                             tag = f"flowedit_t{tmax:.2f}"
-                        comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
+                        comp_ed = composite_with_background(
+                            raw_ed, ex["T"], mt_pred, feather_px=feather_px, outward_px=eff_dilate_px
+                        )
                         cand_names.append(tag)
                         cand_imgs.append(comp_ed)
 
@@ -2233,6 +2812,7 @@ def run_edit_pass(
                 "B": round(float(np.mean([float(r["B"]) for r in rows])), 4),
             }
         )
+        _add_half_split_metrics(summary, rows)
         print("\n=== Full Part 2 Evaluation Summary ===", flush=True)
         print(json.dumps(summary, indent=2), flush=True)
 
@@ -2251,6 +2831,8 @@ def run_ensemble_pass(
     out_dir: str | Path,
     min_clip_score: float = 0.02,
     feather_px: float = 1.5,
+    outward_px: int = 2,
+    robust_rerank: bool = True,
     limit: int = 0,
     only_ids: Optional[Sequence[str]] = None,
     device: Optional[str] = None,
@@ -2288,14 +2870,17 @@ def run_ensemble_pass(
             im_path = eroot / ex_id / "image.png"
             if im_path.is_file():
                 im = Image.open(im_path).convert("RGB")
-                # Ensure strict locality to loc_dir's MT_pred
-                im = composite_with_background(im, ex["T"], mt_pred, feather_px=feather_px)
+                # Preserve 100% alpha=1.0 inside mt_pred + smooth outward ring inside B_i's free 3px zone
+                im = composite_with_background(
+                    im, ex["T"], mt_pred, feather_px=feather_px, outward_px=outward_px
+                )
                 cand_names.append(eroot.parent.name if eroot.name in ("train_preds", "test_preds") else eroot.name)
                 cand_imgs.append(im)
 
         if cand_imgs and mt_pred.any():
-            scores = evaluator.score_edit_candidates(
-                ex["S"], ex["Sp"], ex["MS"], ex["T"], cand_imgs, mt_pred, cache_key=ex_id
+            scores = _score_candidates_robust(
+                evaluator, ex["S"], ex["Sp"], ex["MS"], ex["T"], cand_imgs, mt_pred,
+                cache_key=ex_id, robust=robust_rerank,
             )
             best_i = int(np.argmax(scores))
             best_pred_e = float(scores[best_i])
@@ -2348,6 +2933,7 @@ def run_ensemble_pass(
                 "B": round(float(np.mean([float(r["B"]) for r in rows])), 4),
             }
         )
+        _add_half_split_metrics(summary, rows)
         print("\n=== Ensemble Evaluation Summary ===", flush=True)
         print(json.dumps(summary, indent=2), flush=True)
     else:
@@ -2375,9 +2961,15 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
     parser.add_argument("--ensemble-dirs", nargs="+", default=None, help="Saved prediction dirs to ensemble (for --stage ensemble)")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
-    parser.add_argument("--backend", choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext"], default="flowedit", help="Editing backend for Pass 2")
+    parser.add_argument(
+        "--backend",
+        choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext", "flux_fill_redux"],
+        default="flowedit",
+        help="Editing backend for Pass 2",
+    )
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--vlm-source-only", action="store_true", help="Restrict VLM to (S, Sp, MS) only (never shows T; 100%% Slide-13 compliant)")
+    parser.add_argument("--no-vlm", action="store_true", help="Skip VLM pass for flux_fill_redux (pure SigLIP Redux visual + pixel removal)")
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
     parser.add_argument("--visualcloze-model", default=DEFAULT_VISUALCLOZE_MODEL, help="VisualCloze HF model id (384 or 512)")
     parser.add_argument("--vc-resolution", type=int, default=384, help="VisualCloze/Kontext grid cell resolution (384 or 512)")
@@ -2388,11 +2980,21 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--fk-model", default=DEFAULT_FLUX_KONTEXT_MODEL, help="FLUX.1-Kontext HF model id")
     parser.add_argument("--fk-modes", nargs="+", choices=["instruct", "grid"], default=["instruct"], help="FLUX.1-Kontext modes (default: instruct only; grid is optional)")
     parser.add_argument("--fk-guidance", type=float, nargs="+", default=[2.5, 4.0], help="FLUX.1-Kontext guidance scale(s) for Best-of-K reranking (default: 2.5 4.0)")
-    parser.add_argument("--fk-size", type=int, default=0, help="FLUX.1-Kontext inference size (0=auto: 768 on L4/A100, 512 on T4; or 1024)")
+    parser.add_argument("--fk-size", type=int, default=0, help="FLUX.1-Kontext / FLUX.1-Fill inference size (0=auto: 768 on L4/A100, 512 on T4; or 1024)")
+    parser.add_argument("--ff-model", default=DEFAULT_FLUX_FILL_MODEL, help="FLUX.1-Fill HF model id (for --backend flux_fill_redux)")
+    parser.add_argument("--redux-model", default=DEFAULT_FLUX_REDUX_MODEL, help="FLUX.1-Redux HF model id (for --backend flux_fill_redux)")
+    parser.add_argument("--redux-scale", type=float, default=1.0, help="FLUX.1-Redux visual embedding strength (default: 1.0)")
+    parser.add_argument("--ff-guidance", type=float, default=30.0, help="FLUX.1-Fill guidance scale (default: 30.0)")
     parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=28)
     parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac or IP-Adapter inpaint strength")
+    parser.add_argument(
+        "--preset",
+        choices=["none", "bench8", "bench8_half2", "bench16"],
+        default="none",
+        help="Built-in benchmark ID subsets: bench8 (Half-1), bench8_half2 (Half-2), bench16 (stratified 8+8)",
+    )
     parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--force-prompts", action="store_true", help="Re-generate prompts even if edit_prompts.json exists")
     parser.add_argument("--feather-px", type=float, default=1.5)
@@ -2411,6 +3013,7 @@ def main(argv: Optional[Sequence[str]] = None):
 
     data_dir = args.data_dir or _default_data_dir()
     prompts_path = Path(args.prompts_json) if args.prompts_json else (Path(args.out_dir) / f"edit_prompts_{args.split}.json")
+    active_ids = _resolve_preset_ids(args.preset, args.only_ids)
 
     if args.stage == "ensemble":
         run_ensemble_pass(
@@ -2420,13 +3023,17 @@ def main(argv: Optional[Sequence[str]] = None):
             ensemble_dirs=args.ensemble_dirs or [],
             out_dir=args.out_dir,
             feather_px=args.feather_px,
+            outward_px=2 if args.mask_dilate_px is None else int(args.mask_dilate_px),
+            robust_rerank=not args.no_robust_rerank,
             limit=args.limit,
-            only_ids=args.only_ids,
+            only_ids=active_ids,
         )
         return
 
-    run_prompts_needed = (args.backend not in ("visualcloze", "flux_kontext")) or (
-        args.backend == "flux_kontext" and ("instruct" in args.fk_modes)
+    run_prompts_needed = (
+        (args.backend in ("flowedit", "ipadapter"))
+        or (args.backend == "flux_kontext" and ("instruct" in args.fk_modes))
+        or (args.backend == "flux_fill_redux" and not args.no_vlm)
     )
     if args.stage in ("all", "prompts") and run_prompts_needed:
         run_prompt_pass(
@@ -2435,9 +3042,9 @@ def main(argv: Optional[Sequence[str]] = None):
             loc_dir=args.loc_dir,
             prompts_path=prompts_path,
             vlm_model=args.vlm_model,
-            source_only=bool(args.vlm_source_only or args.backend == "flux_kontext"),
+            source_only=bool(args.vlm_source_only or args.backend in ("flux_kontext", "flux_fill_redux")),
             limit=args.limit,
-            only_ids=args.only_ids,
+            only_ids=active_ids,
             device=args.device,
             force=args.force_prompts,
         )
@@ -2461,6 +3068,11 @@ def main(argv: Optional[Sequence[str]] = None):
             fk_modes=args.fk_modes,
             fk_guidance=args.fk_guidance,
             fk_size=args.fk_size,
+            ff_model=args.ff_model,
+            redux_model=args.redux_model,
+            redux_scale=args.redux_scale,
+            ff_guidance=args.ff_guidance,
+            use_vlm=not args.no_vlm,
             ip_scale=args.ip_scale,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
@@ -2473,7 +3085,7 @@ def main(argv: Optional[Sequence[str]] = None):
             use_cpu_offload=not args.no_cpu_offload,
             seed=args.seed,
             limit=args.limit,
-            only_ids=args.only_ids,
+            only_ids=active_ids,
             shard_idx=args.shard_idx,
             num_shards=args.num_shards,
             resume=args.resume,

@@ -105,6 +105,38 @@ def mask_iou(pred_mask: np.ndarray, gt_mask: np.ndarray) -> float:
     return float((pred & gt).sum()) / float(union)
 
 
+def clean_source_mask(mask_bool: np.ndarray) -> np.ndarray:
+    """Strip spurious 1px full-edge white border lines present in 83/198 Part 2 MS.png masks.
+
+    Copies the adjacent interior row/column instead of zeroing blindly so legitimate masks that
+    truly touch an image boundary remain intact right up to the edge. Keep raw MS inside official
+    metric evaluation so local Delta_S matches Kaggle's server, and use clean_source_mask(MS) for
+    all localization, cropping, reference encoding, and color statistics.
+    """
+    m = np.asarray(mask_bool, dtype=bool).copy()
+    if m.ndim != 2 or m.shape[0] < 8 or m.shape[1] < 8:
+        return m
+    orig = m.copy()
+    clean_bot = float(orig[-1, :].mean()) > 0.95 and float(orig[-2, :-1].mean()) < 0.98
+    clean_right = float(orig[:, -1].mean()) > 0.95 and float(orig[:-1, -2].mean()) < 0.98
+    clean_top = float(orig[0, :].mean()) > 0.95 and float(orig[1, 1:].mean()) < 0.98
+    clean_left = float(orig[:, 0].mean()) > 0.95 and float(orig[1:, 1].mean()) < 0.98
+
+    if clean_bot:
+        m[-1, :] = orig[-2, :]
+    if clean_right:
+        m[:, -1] = orig[:, -2]
+    if clean_bot and clean_right:
+        m[-1, -1] = orig[-2, -2]
+    if clean_top:
+        m[0, :] = orig[1, :]
+    if clean_left:
+        m[:, 0] = orig[:, 1]
+    if clean_top and clean_left:
+        m[0, 0] = orig[1, 1]
+    return m
+
+
 def dilate_mask(mask_bool: np.ndarray, radius: int = BG_TOLERANCE_PX) -> np.ndarray:
     """Dilate a boolean mask by a Euclidean radius in pixels."""
     mask = np.asarray(mask_bool, dtype=bool)
@@ -136,16 +168,39 @@ def composite_with_background(
     orig_img: Image.Image,
     mask_bool: np.ndarray,
     feather_px: float = 0.0,
+    outward_px: int = 0,
 ) -> Image.Image:
-    """Composite edited pixels strictly inside mask_bool onto orig_img (exact background outside)."""
+    """Composite edited pixels onto orig_img with optional outward-ring feathering.
+
+    When outward_px > 0 (e.g. 2 px, strictly inside B_i's free 3-px LPIPS tolerance border),
+    100% of mask_bool receives alpha = 1.0 (zero inward dilution of thin/small target parts!)
+    and the smooth transition taper lives strictly in the 1..outward_px outer ring.
+    """
     ed = np.asarray(edited_img.convert("RGB"), dtype=np.float32)
     bg = np.asarray(orig_img.convert("RGB"), dtype=np.float32)
     mask = np.asarray(mask_bool, dtype=bool)
-    if feather_px > 0.0:
+    if not mask.any():
+        return Image.fromarray(bg.round().clip(0, 255).astype(np.uint8), mode="RGB")
+
+    if outward_px > 0:
         try:
             from scipy import ndimage
 
-            # Feather strictly INSIDE the mask so pixels outside mask stay 100% untouched.
+            dist_out = ndimage.distance_transform_edt(~mask)
+            taper = max(float(outward_px) + 0.5, float(feather_px) + 0.5)
+            alpha_2d = np.where(
+                mask,
+                1.0,
+                np.where(dist_out <= float(outward_px), np.clip(1.0 - dist_out / taper, 0.0, 1.0), 0.0),
+            ).astype(np.float32)
+            alpha = alpha_2d[..., None]
+        except ImportError:
+            alpha = dilate_mask(mask, radius=int(outward_px)).astype(np.float32)[..., None]
+    elif feather_px > 0.0:
+        try:
+            from scipy import ndimage
+
+            # Legacy inward feather strictly inside mask_bool
             dist_in = ndimage.distance_transform_edt(mask)
             alpha = np.clip(dist_in / float(feather_px), 0.0, 1.0)[..., None]
         except ImportError:

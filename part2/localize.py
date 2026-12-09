@@ -29,6 +29,7 @@ from PIL import Image
 
 from part2.metric import (
     IMAGE_SIZE,
+    clean_source_mask,
     list_examples,
     load_example,
     localization_score,
@@ -573,18 +574,21 @@ class Part2Localizer:
 
     def localize(self, S: Image.Image, MS: np.ndarray, T: Image.Image) -> LocalizationResult:
         """Transfer source mask MS from S to target image T -> crisp MT_pred + centroid (x, y)."""
+        ms_clean = clean_source_mask(MS)
+        if not ms_clean.any():
+            ms_clean = np.asarray(MS, dtype=bool)
         feat_s, feat_t = self.dino.extract_pair(S, T)
-        prob_map = transfer_mask_probs_np(feat_s, feat_t, MS, temperature=self.temperature)
-        raw_mask, comps = filter_prob_components(prob_map, MS, prob_threshold=self.prob_threshold)
+        prob_map = transfer_mask_probs_np(feat_s, feat_t, ms_clean, temperature=self.temperature)
+        raw_mask, comps = filter_prob_components(prob_map, ms_clean, prob_threshold=self.prob_threshold)
 
         if not comps:
-            cx, cy = mask_centroid(MS)
+            cx, cy = mask_centroid(ms_clean)
             return LocalizationResult(
-                mask=MS.copy(), x=cx, y=cy, prob_map=prob_map, raw_mask=raw_mask, used_sam=False
+                mask=ms_clean.copy(), x=cx, y=cy, prob_map=prob_map, raw_mask=raw_mask, used_sam=False
             )
 
-        _, ms_cc = connected_components(MS)
-        expected_comp_area = float(MS.sum()) / float(max(len(comps), ms_cc, 1))
+        _, ms_cc = connected_components(ms_clean)
+        expected_comp_area = float(ms_clean.sum()) / float(max(len(comps), ms_cc, 1))
 
         final_mask = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=bool)
         used_sam_any = False
@@ -594,7 +598,7 @@ class Part2Localizer:
             used_sam_any |= used
 
         if not final_mask.any():
-            final_mask = raw_mask if raw_mask.any() else MS.copy()
+            final_mask = raw_mask if raw_mask.any() else ms_clean.copy()
 
         cx, cy = mask_centroid(final_mask)
         return LocalizationResult(
@@ -623,8 +627,12 @@ def run_localize(
     out_dir: Optional[str | Path],
     localizer: Part2Localizer,
     limit: int = 0,
+    only_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, object]:
     examples = list_examples(data_dir, split=split)
+    if only_ids:
+        wanted = set(only_ids)
+        examples = [(eid, ep) for eid, ep in examples if eid in wanted]
     if limit > 0:
         examples = examples[:limit]
 
@@ -637,13 +645,14 @@ def run_localize(
             # Save official intermediate files (T as placeholder image.png until Stage 3 overwrites it)
             save_prediction(out_dir, ex_id, ex["T"], res.x, res.y, mask=res.mask)
 
+        ms_clean = clean_source_mask(ex["MS"])
         row: Dict[str, object] = {
             "id": ex_id,
             "pred_x": round(res.x, 3),
             "pred_y": round(res.y, 3),
-            "ms_pct": round(100.0 * float(ex["MS"].mean()), 3),
+            "ms_pct": round(100.0 * float(ms_clean.mean()), 3),
             "pred_pct": round(100.0 * float(res.mask.mean()), 3),
-            "ms_cc": connected_components(ex["MS"])[1],
+            "ms_cc": connected_components(ms_clean)[1],
             "pred_cc": connected_components(res.mask)[1],
             "used_sam": res.used_sam,
         }
@@ -695,6 +704,14 @@ def run_localize(
         if multi:
             summary["multi_cc_L"] = round(float(np.mean([float(r["L"]) for r in multi])), 4)
             summary["multi_cc_iou"] = round(float(np.mean([float(r["mask_iou"]) for r in multi])), 4)
+        h1 = [r for r in rows if int(str(r["id"]).split("_")[1]) < 99]
+        h2 = [r for r in rows if int(str(r["id"]).split("_")[1]) >= 99]
+        if h1:
+            summary["half1_L"] = round(float(np.mean([float(r["L"]) for r in h1])), 4)
+            summary["half1_iou"] = round(float(np.mean([float(r["mask_iou"]) for r in h1])), 4)
+        if h2:
+            summary["half2_L"] = round(float(np.mean([float(r["L"]) for r in h2])), 4)
+            summary["half2_iou"] = round(float(np.mean([float(r["mask_iou"]) for r in h2])), 4)
 
         worst = sorted(rows, key=lambda r: float(r["L"]))[:10]
         print("\n=== Localization Summary ===")
@@ -728,10 +745,20 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--temperature", type=float, default=0.05)
     parser.add_argument("--prob-threshold", type=float, default=0.45)
     parser.add_argument("--area-prior-weight", type=float, default=0.05)
+    parser.add_argument(
+        "--preset",
+        choices=["none", "bench8", "bench8_half2", "bench16"],
+        default="none",
+        help="Built-in benchmark ID subsets: bench8 (Half-1), bench8_half2 (Half-2), bench16 (stratified 8+8)",
+    )
+    parser.add_argument("--only-ids", nargs="+", default=None, help="Optional list of example IDs to process")
     parser.add_argument("--limit", type=int, default=0, help="Limit number of examples for quick smoke test")
     args = parser.parse_args(argv)
 
+    from part2.edit import _resolve_preset_ids
+
     data_dir = args.data_dir or _default_data_dir()
+    active_ids = _resolve_preset_ids(args.preset, args.only_ids)
     localizer = Part2Localizer(
         dino_model=args.dino_model,
         sam_model=args.sam_model,
@@ -741,7 +768,7 @@ def main(argv: Optional[Sequence[str]] = None):
         area_prior_weight=args.area_prior_weight,
         part1_run=args.part1_run,
     )
-    run_localize(data_dir, args.split, args.out_dir, localizer, limit=args.limit)
+    run_localize(data_dir, args.split, args.out_dir, localizer, limit=args.limit, only_ids=active_ids)
 
 
 if __name__ == "__main__":
