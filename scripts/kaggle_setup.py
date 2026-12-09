@@ -4,8 +4,9 @@ puts into os.environ stay in the notebook process (and every !python command sta
     %run scripts/kaggle_setup.py
 
 Steps (each one is safe to repeat):
-1. Install the pip packages of environment.yml (except torch / torchvision: Kaggle ships CUDA builds)
-   plus the Part 2 editing packages.
+1. Install the pip packages of environment.yml that Kaggle lacks or has in another version (not torch / numpy /
+   pandas & co., which stay as preinstalled) plus the Part 2 editing packages. If that changes a package the
+   kernel already imported, it stops and asks for a kernel restart.
 2. Load the secrets from Kaggle Secrets (Add-ons > Secrets, attached to the notebook) into the environment:
    HF_TOKEN (gated FLUX / SD3.5 models), WANDB_API_KEY (Part 1 encoder), KAGGLE_USERNAME + KAGGLE_KEY (submit).
 3. Find the Part 2 data: the attached competition input, or download it with the Kaggle CLI.
@@ -24,7 +25,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-SKIP = ("torch", "torchvision")  # keep Kaggle's CUDA builds
+# Kept as preinstalled by Kaggle: its CUDA torch builds, the running kernel, and the core scientific stack. Replacing
+# numpy & co. while the kernel has them loaded mixes old and new files (ImportError: cannot import name '_slice').
+SKIP = ("torch", "torchvision", "ipykernel", "numpy", "pandas", "pillow", "matplotlib", "tqdm", "pyyaml", "six")
 # Part 2 editing stack, as installed by the Part 2 notebooks (not pinned in environment.yml yet).
 PART2_PACKAGES = ["bitsandbytes", "accelerate", "sentencepiece", "protobuf", "qwen-vl-utils", "lpips", "scipy"]
 
@@ -41,6 +44,31 @@ def pip_requirements():
     pip_list = next(d["pip"] for d in env["dependencies"] if isinstance(d, dict) and "pip" in d)
     keep = [r for r in pip_list if r.split("==")[0].split(">=")[0].split("[")[0].strip().lower() not in SKIP]
     return keep + PART2_PACKAGES
+
+
+def loaded_versions():
+    """Installed version of every distribution whose top-level module is already imported in this process."""
+    from importlib.metadata import packages_distributions, version
+
+    out = {}
+    for module, dists in packages_distributions().items():
+        if module in sys.modules:
+            for dist in dists:
+                try:
+                    out[dist] = version(dist)
+                except Exception:
+                    pass
+    return out
+
+
+def install():
+    before = loaded_versions()
+    run([sys.executable, "-m", "pip", "install", "-q", *pip_requirements()])
+    after = loaded_versions()
+    changed = sorted(d for d in before if after.get(d) not in (None, before[d]))
+    if changed:
+        raise SystemExit(f"pip changed packages this kernel had already loaded: {changed}. Restart the kernel "
+                         "(Run > Restart & clear cell outputs) and run the notebook again; the second setup installs nothing.")
 
 
 def find_part2_data():
@@ -94,7 +122,7 @@ def main(argv=None):
 
     os.chdir(REPO_ROOT)
     if not args.no_install:
-        run([sys.executable, "-m", "pip", "install", "-q", *pip_requirements()])
+        install()
 
     from src.utils.env import load_secrets
 
