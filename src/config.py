@@ -37,12 +37,22 @@ RUNTIME_PATHS = {
         "weights_dir": DRIVE_ROOT / "weights",
     },
     "kaggle": {
-        "data_dir": Path("/kaggle/input/competitions/aml-challenge-2026-27"),
-        "data_dir_part2": Path("/kaggle/input/competitions/aml-challenge-2026-27-part-2"),
+        # Competition data attached as notebook input (read-only) if present, else downloaded to /kaggle/working/data.
+        "data_dir": None,
+        "data_dir_part2": None,
+        # /kaggle/working is saved with a committed notebook version (max ~20 GB); keep only predictions there.
         "output_dir": Path("/kaggle/working/outputs"),
         "weights_dir": Path("/kaggle/working/weights"),
     },
 }
+
+
+def _kaggle_data_dir(competition, fallback):
+    """Where Kaggle mounts an attached competition (the layout differs between notebook versions), else fallback."""
+    for root in (Path("/kaggle/input/competitions"), Path("/kaggle/input")):
+        if (root / competition).is_dir():
+            return root / competition
+    return fallback
 
 # Environment variables that override the paths above.
 PATH_ENV_VARS = {
@@ -68,6 +78,9 @@ def get_config(runtime="auto"):
     if runtime not in RUNTIME_PATHS:
         raise ValueError(f"Unknown runtime {runtime!r}. Use one of {sorted(RUNTIME_PATHS)}.")
     paths = dict(RUNTIME_PATHS[runtime])
+    if runtime == "kaggle":
+        paths["data_dir"] = _kaggle_data_dir(COMPETITION, Path("/kaggle/working/data/raw"))
+        paths["data_dir_part2"] = _kaggle_data_dir(COMPETITION_PART2, Path("/kaggle/working/data/part2"))
     if runtime == "colab" and not DRIVE_ROOT.parent.is_dir():
         # Drive not mounted: keep runs on the local disk (lost when the session ends).
         paths.update(output_dir=Path("/content/outputs"), weights_dir=Path("/content/weights"))

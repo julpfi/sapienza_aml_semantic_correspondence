@@ -18,10 +18,13 @@ part2/                 Part 2 pipeline
   localize.py          Stage 1: MS -> MT_pred + point (Part 1 encoder features + SAM 2.1)
   edit.py              Stage 2: edit T inside MT_pred (FlowEdit SD3.5, IP-Adapter SDXL, VisualCloze, FLUX Kontext / Fill+Redux)
   metric.py            Local copy of the official metric, submission builder and validator
+  finetune.py          PLACEHOLDER for fine-tuning, with the W&B logging every training run must use
 src/config.py          Runtime paths (local / Colab / Kaggle) and the W&B project
-src/utils/env.py       Secrets from .env or Colab Secrets
-scripts/               colab_setup.py (Colab session), kaggle_io.py (data download, submissions)
-colab/                 part2_run.ipynb (full pipeline), part2_inspect_data.ipynb
+src/utils/env.py       Secrets from .env, Colab Secrets or Kaggle Secrets
+scripts/               kaggle_setup.py / colab_setup.py (session setup), run_sharded.py (one shard per GPU),
+                       kaggle_io.py (data download, submissions)
+notebooks/             kaggle_part2.ipynb: full pipeline on Kaggle (localize, edit, evaluate, submit)
+colab/                 part2_run.ipynb (same pipeline on Colab), part2_inspect_data.ipynb
 archive/part1/         Part 1 training, sweep, evaluation and docs, unchanged and not imported (see its README)
 ```
 
@@ -66,5 +69,18 @@ python -m part2.edit --split train --loc-dir outputs/part2_loc --out-dir outputs
 python -m part2.metric evaluate --pred-dir outputs/part2_edit
 ```
 
-On Colab: open `colab/part2_run.ipynb` from GitHub, add `KAGGLE_USERNAME`, `KAGGLE_KEY`, `WANDB_API_KEY` and
-`HF_TOKEN` to Colab Secrets, and run all cells.
+## Run on Kaggle
+
+1. *File > Import Notebook > GitHub*: `notebooks/kaggle_part2.ipynb` of your branch. The notebook clones the repo
+   itself, so push code changes before running.
+2. Notebook settings: Accelerator **GPU T4 x2**, Internet **On** (phone-verified account).
+   Optionally *Add Input* > the competition `aml-challenge-2026-27-part-2` (otherwise it is downloaded).
+3. *Add-ons > Secrets*: `HF_TOKEN`, `WANDB_API_KEY`, `KAGGLE_USERNAME`, `KAGGLE_KEY`, each attached to the
+   notebook. `src/utils/env.py` reads them (as it reads `.env` locally and Colab Secrets on Colab).
+4. Set the first cell and run. For long runs use *Save Version > Save & Run All*: it runs without the browser
+   (max 12 h) and keeps `/kaggle/working/outputs` (predictions, `submission.csv`) as the version's output.
+
+Part 2 takes a CSV upload, so the notebook can stay online the whole time and submit with the Kaggle CLI
+(`SUBMIT_TO_KAGGLE = True`). The editing backends are sharded over both T4s with `scripts/run_sharded.py`.
+
+On Colab: `colab/part2_run.ipynb` with the same keys in Colab Secrets.
