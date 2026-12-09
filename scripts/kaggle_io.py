@@ -1,9 +1,8 @@
 """Download the competition data, or upload a submission, with the Kaggle CLI.
 
-    python scripts/kaggle_io.py download                         # Part 1 into data_dir
-    python scripts/kaggle_io.py download --part 2                # Part 2 into data_dir_part2
-    python scripts/kaggle_io.py submit --file outputs/<run_id>/submission.csv --message "baseline"
-    python scripts/kaggle_io.py submit --part 2 --file outputs/<run_id>/submission.csv --message "baseline"
+    python scripts/kaggle_io.py download                         # Part 2 into data_dir_part2
+    python scripts/kaggle_io.py download --part 1                # Part 1 into data_dir
+    python scripts/kaggle_io.py submit --file outputs/<run_id>/submission.csv --message "baseline"   # Part 2
 
 Needs KAGGLE_USERNAME and KAGGLE_KEY (from .env or Colab Secrets). Each teammate must accept
 the competition rules on the Kaggle website first, otherwise the download fails with a 403.
@@ -53,7 +52,7 @@ def _part_target(cfg, part):
     return cfg["competition"], Path(cfg["data_dir"])
 
 
-def download(cfg, part=1):
+def download(cfg, part=2):
     competition, data_dir = _part_target(cfg, part)
     if (data_dir / DONE_MARKER).exists() or (part == 2 and (data_dir / "train").is_dir() and (data_dir / "test").is_dir()):
         print(f"Data already present: {data_dir}")
@@ -90,7 +89,7 @@ def download(cfg, part=1):
     return data_dir
 
 
-def submit(cfg, file, message, part=1):
+def submit(cfg, file, message, part=2):
     competition, _ = _part_target(cfg, part)
     kaggle = kaggle_cli()
     result = subprocess.run([kaggle, "competitions", "submit", "-c", competition, "-f", str(file),
@@ -103,7 +102,7 @@ def submit(cfg, file, message, part=1):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["download", "submit"])
-    parser.add_argument("--part", type=int, choices=[1, 2], default=1, help="Competition part (1 or 2, default 1)")
+    parser.add_argument("--part", type=int, choices=[1, 2], default=2, help="Competition part (1 or 2, default 2)")
     parser.add_argument("--file", help="submit: path of submission.csv")
     parser.add_argument("--message", default="", help="submit: description shown on Kaggle")
     args = parser.parse_args()

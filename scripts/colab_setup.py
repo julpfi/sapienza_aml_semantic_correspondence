@@ -9,8 +9,8 @@ Steps (each one is safe to repeat):
    a CUDA build of torch/torchvision, so those two are skipped.
 3. Load the secrets (Colab Secrets, or a .env file in the repo) into the environment.
 4. Mount Google Drive, so runs, weights and feature caches survive a disconnect.
-5. Download the competition data (scripts/kaggle_io.py) and the DINOv2 weights, plus the Stable Diffusion
-   weights when fusion != "none" (scripts/download_weights.py; on Drive, so only the first session downloads).
+5. Download the competition data (scripts/kaggle_io.py, Part 2 by default).
+Model weights are fetched on first use (Hugging Face; the Part 1 encoder from W&B, see part1/encoder.py).
 Paths are then resolved by src/config.py for the "colab" runtime.
 """
 
@@ -93,13 +93,11 @@ def mount_drive():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--branch", default="v1")
-    parser.add_argument("--part", type=int, choices=[1, 2], default=1)
-    parser.add_argument("--preset", default=None)
+    parser.add_argument("--part", type=int, choices=[1, 2], default=2)
     parser.add_argument("--no-pull", action="store_true")
     parser.add_argument("--no-install", action="store_true")
     parser.add_argument("--no-drive", action="store_true")
     parser.add_argument("--no-data", action="store_true")
-    parser.add_argument("--no-weights", action="store_true")
     args = parser.parse_args(argv)
 
     os.chdir(REPO_ROOT)
@@ -113,11 +111,6 @@ def main(argv=None):
         mount_drive()
     if not args.no_data:
         run([sys.executable, "scripts/kaggle_io.py", "download", "--part", str(args.part)])
-    if not args.no_weights and args.part == 1:
-        dl_cmd = [sys.executable, "scripts/download_weights.py"]
-        if args.preset and args.preset != "none":
-            dl_cmd += ["--preset", args.preset]
-        run(dl_cmd)
     print("Colab setup complete.")
 
 

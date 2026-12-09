@@ -9,9 +9,10 @@ and whole objects (60%+) with one unified pipeline:
     3. Final predicted point = centroid(MT_pred).
 
 CLI examples:
-    python -m part2.localize --split train --out-dir outputs/part2_loc_dinov2_sam2
+    python -m part2.localize --split train --out-dir outputs/part2_loc_p1lora_sam2          # Part 1 LoRA (default)
     python -m part2.localize --split train --sam-model none --out-dir outputs/part2_loc_dinov2_only
-    python -m part2.localize --split train --part1-run 20261123-115040_train --out-dir outputs/part2_loc_p1lora
+    python -m part2.localize --split train --part1-run none --out-dir outputs/part2_loc_frozen_dinov2
+    python -m part2.localize --split train --part1-run 20261129-115704_train --out-dir outputs/part2_loc_p1_sdadapter
 """
 
 from __future__ import annotations
@@ -288,31 +289,10 @@ class _DinoFeatureExtractor:
         self.model = None
 
         if part1_run:
-            # Load Part 1 trained checkpoint (DINOv2-Large LoRA / fusion / head) cleanly
-            from src.config import get_config
-            from src.models import build_model
-            from src.utils.checkpoint import checkpoint_path, load_checkpoint, load_model_weights
+            # Trained Part 1 encoder (DINOv2 LoRA, optionally + SD fusion) from its W&B artifact
+            from part1 import load_part1_encoder
 
-            cfg = get_config()
-            run_dir = Path(cfg["output_dir"]) / part1_run
-            run_cfg = dict(cfg)
-            run_cfg_path = run_dir / "config.json"
-            if run_cfg_path.is_file():
-                run_cfg.update(json.loads(run_cfg_path.read_text()))
-            # Keep current environment paths (Colab/local) even if config.json came from another machine
-            for k in ("data_dir", "output_dir", "weights_dir", "data_dir_part2"):
-                if k in cfg:
-                    run_cfg[k] = cfg[k]
-            run_cfg["image_size"] = self.image_size
-
-            self.part1_model = build_model(run_cfg, device=device).eval()
-            ckpt_file = checkpoint_path(run_dir, "best.pt")
-            ckpt = load_checkpoint(ckpt_file, map_location=device)
-            if ckpt is None:
-                raise FileNotFoundError(f"Part 1 checkpoint not found: {ckpt_file}")
-            weights = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-            load_model_weights(self.part1_model, weights)
-            print(f"[localize] Loaded Part 1 checkpoint: {ckpt_file}")
+            self.part1_model = load_part1_encoder(part1_run, device=device, image_size=self.image_size)
             self.dtype = torch.float16 if device == "cuda" else torch.float32
             return
 
@@ -365,7 +345,7 @@ class _DinoFeatureExtractor:
         with torch.no_grad():
             if self.part1_model is not None:
                 f = self.part1_model(x.float())  # [2, C, H_p, W_p]
-                fs, ft = self.part1_model.pair_features(f[0], f[1])
+                fs, ft = f[0], f[1]
                 fs = F.normalize(fs.float(), dim=0).permute(1, 2, 0).cpu().numpy()
                 ft = F.normalize(ft.float(), dim=0).permute(1, 2, 0).cpu().numpy()
                 return fs, ft
@@ -734,13 +714,19 @@ def run_localize(
 
 
 def main(argv: Optional[Sequence[str]] = None):
+    from part1.encoder import DEFAULT_PART1_RUN
+
     parser = argparse.ArgumentParser(description="Part 2 Stage 2: Mask & Centroid Localization.")
     parser.add_argument("--split", choices=["train", "test"], default="train")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--out-dir", default=None, help="Directory to write predictions/<id>/{mask.png,point.json,image.png}")
     parser.add_argument("--dino-model", default=DEFAULT_DINO_MODEL)
     parser.add_argument("--sam-model", default=DEFAULT_SAM_MODEL, help="HF SAM2/SAM model id, or 'none' for DINOv2-only")
-    parser.add_argument("--part1-run", default=None, help="Optional Part 1 run_id (e.g. 20261123-115040_train) to use its LoRA backbone")
+    parser.add_argument(
+        "--part1-run",
+        default=DEFAULT_PART1_RUN,
+        help=f"W&B run id of the Part 1 encoder (default {DEFAULT_PART1_RUN}, Kaggle LB 0.70); 'none' = frozen --dino-model",
+    )
     parser.add_argument("--image-size", type=int, default=644)
     parser.add_argument("--temperature", type=float, default=0.05)
     parser.add_argument("--prob-threshold", type=float, default=0.45)
@@ -766,7 +752,7 @@ def main(argv: Optional[Sequence[str]] = None):
         temperature=args.temperature,
         prob_threshold=args.prob_threshold,
         area_prior_weight=args.area_prior_weight,
-        part1_run=args.part1_run,
+        part1_run=None if str(args.part1_run).lower() == "none" else args.part1_run,
     )
     run_localize(data_dir, args.split, args.out_dir, localizer, limit=args.limit, only_ids=active_ids)
 

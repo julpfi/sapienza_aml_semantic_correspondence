@@ -1,72 +1,70 @@
-# Semantic correspondence: AML Challenge 2026/27
+# AML Challenge 2026/27: semantic correspondence and edit transfer
 
-Our code for the [AML Challenge](https://www.kaggle.com/competitions/aml-challenge-2026-27/overview):
-given a source image, a target image and a source point, predict the corresponding point in the
-target image. The score is PCK@0.10.
-
-**How to run everything: [docs/RUN.md](docs/RUN.md).**
-Analysis of the first fine-tuning run: [docs/REVIEW_finetuning.md](docs/REVIEW_finetuning.md).
+- **Part 1** ([competition](https://www.kaggle.com/competitions/aml-challenge-2026-27/overview), finished): given a
+  source image, a target image and a source point, predict the corresponding point in the target (PCK@0.10).
+  Best model: DINOv2-large + LoRA, Kaggle 0.70. It is kept here only as a trained **encoder** loaded from W&B.
+- **Part 2** (current): given S, the edited S′, the edit mask MS and a target T, find the matching region in T and
+  apply the same edit to it. Score `0.30·L + 0.50·E + 0.20·B` (localization, edit transfer, background).
+  Results and experiments: [part2/results.md](part2/results.md).
 
 ## Structure
 
 ```text
-run.py              Single entry point: --mode train | evaluate | submit
-environment.yml     Dependencies (conda env `advance`)
-.env.example        Secret names; copy to .env (ignored by git)
-src/config.py       The only configuration (BASE) and runtime paths (local / Colab / Kaggle)
-src/models/         DINOv2 backbone (Hugging Face), optional head (old runs), matching, losses
-src/train.py        Training: fine-tuning the last two blocks (T4: auto batch, AdamW + OneCycleLR, layer decay)
-src/augment.py      Training augmentation (flip, crop, rotation, colour) with the edge rule
-src/evaluate.py     Validation PCK report (groups, error types)
-src/sweep.py        Evaluation sweep: matching settings x image_size x model (report only)
-src/predict.py      Test predictions and submission file
-src/diagnostics.py  Worst-case visual check, W&B evaluation logging
-src/metrics.py      PCK@0.10, groups, error types
-src/utils/          Run folders, checkpoints, secrets, feature cache, GPU batch probe, W&B
-data/               Dataset code (+ data/raw/ for the download, not in git); see data/README.md
-splits/             Shared validation split, tracked in git
-scripts/            Colab setup, weight download, Kaggle download/submit, augmentation check
-colab/run.ipynb     Thin Colab runner
-notebooks/          Thin Kaggle runner (offline)
-docs/               RUN.md (how to run, hyperparameters, W&B charts), REVIEW_finetuning.md
-outputs/<run_id>/   One folder per run: config.json + results (not in git), see RUN.md
+part1/                 Trained Part 1 encoder, loaded from W&B (inference only)
+  encoder.py           load_part1_encoder(run_id) -> frozen DINOv2 (+ LoRA, + optional SD fusion) feature encoder
+  backbone.py lora.py  DINOv2 backbone and LoRA layers
+  fusion.py sd.py      Stable Diffusion 2.1 feature fusion (only for runs trained with fusion != "none")
+part2/                 Part 2 pipeline
+  localize.py          Stage 1: MS -> MT_pred + point (Part 1 encoder features + SAM 2.1)
+  edit.py              Stage 2: edit T inside MT_pred (FlowEdit SD3.5, IP-Adapter SDXL, VisualCloze, FLUX Kontext / Fill+Redux)
+  metric.py            Local copy of the official metric, submission builder and validator
+src/config.py          Runtime paths (local / Colab / Kaggle) and the W&B project
+src/utils/env.py       Secrets from .env or Colab Secrets
+scripts/               colab_setup.py (Colab session), kaggle_io.py (data download, submissions)
+colab/                 part2_run.ipynb (full pipeline), part2_inspect_data.ipynb
+archive/part1/         Part 1 training, sweep, evaluation and docs, unchanged and not imported (see its README)
 ```
+
+## Part 1 encoder
+
+Every Part 1 training run uploaded its best checkpoint to W&B as the model artifact `<run_id>-best`
+(project `sapienza-aml-semantic-correspondence`). The checkpoint stores the trained weights and the run's full
+config, so any run can be rebuilt without the training code:
+
+```python
+from part1 import load_part1_encoder
+
+enc = load_part1_encoder()                        # default: 20261123-115040_train (Kaggle 0.70)
+enc = load_part1_encoder("20261129-115704_train") # any run id with a W&B artifact
+feats = enc.features([img_s, img_t])              # [2, C, h, w], L2-normalised per cell
+```
+
+```bash
+python -m part1.encoder [run_id]                  # download + build once, print the settings
+```
+
+The download needs `WANDB_API_KEY`. It is cached at `<weights_dir>/part1/<run_id>/best.pt`; a file placed
+there is used without W&B. `part2.localize` uses the default run unless `--part1-run none` (frozen DINOv2).
+
+Main runs (val PCK@0.10 on the shared 453-query split):
+
+| Run | Model | Val | Kaggle |
+|---|---|---:|---:|
+| `20261123-115040_train` (default) | DINOv2-large, LoRA last 6 blocks, 840 px | 68.4 | **0.70** |
+| `20261129-115704_train` | DINOv2-large LoRA + SD 2.1 adapter fusion, 644 px | 72.6 | – |
+| `20261129-153445_train` | DINOv2-large LoRA + SD 2.1 adapter_mix fusion | 71.7 | – |
 
 ## Quick start (local)
 
 ```bash
 conda env create -f environment.yml
 conda activate advance
-cp .env.example .env                                 # add your Kaggle / W&B / HF keys
-python scripts/kaggle_io.py download                 # competition data -> data/raw/
-python run.py --mode evaluate                       # validation PCK@0.10 (frozen baseline: 41.1; 40.4 with the old 5x5 window)
-python run.py --mode submit                         # outputs/<run_id>/submission.csv
+cp .env.example .env                              # Kaggle / W&B / HF keys
+python scripts/kaggle_io.py download              # Part 2 data
+python -m part2.localize --split train --out-dir outputs/part2_loc
+python -m part2.edit --split train --loc-dir outputs/part2_loc --out-dir outputs/part2_edit
+python -m part2.metric evaluate --pred-dir outputs/part2_edit
 ```
 
-## Run on Colab
-
-1. In Colab, go to File > Open notebook > GitHub, search for this repo and open `colab/run.ipynb`.
-   Do not clone manually: the notebook does this.
-2. Select a GPU under Runtime > Change runtime type.
-3. First time only: accept the competition rules on Kaggle.
-4. First time only: add `KAGGLE_USERNAME`, `KAGGLE_KEY`, `WANDB_API_KEY` and `HF_TOKEN` to Colab
-   Secrets and allow notebook access.
-5. Set the options in the first code cell and run all cells.
-
-Commit and push changes before running them, because Colab pulls code from GitHub. Runs are saved
-to each person's own Google Drive, under `aml_semantic_correspondence/outputs`.
-
-## Settings
-
-There is one configuration: `BASE` in `src/config.py`. To change a setting, edit it there and
-start a new run. Every run saves the full
-settings it used in `outputs/<run_id>/config.json`.
-
-## Checkpoints
-
-- `checkpoints/last.pt` and `checkpoints/best.pt` are saved to the run folder (your Drive on Colab).
-  To continue after a disconnect, set `RESUME` in the notebook to the run ID, or run
-  `python run.py --mode train --resume <run_id>`. The run reuses the settings in its `config.json`.
-- At the end of training, `best.pt` is uploaded to W&B as the artifact `<run_id>-best`.
-- To start from a teammate's model, copy the artifact's full name from W&B into `init_artifact`
-  in `BASE` (`<entity>/<project>/<run_id>-best:latest`).
+On Colab: open `colab/part2_run.ipynb` from GitHub, add `KAGGLE_USERNAME`, `KAGGLE_KEY`, `WANDB_API_KEY` and
+`HF_TOKEN` to Colab Secrets, and run all cells.
