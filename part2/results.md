@@ -22,11 +22,12 @@ $$s_i = 0.30\,L_i + 0.50\,E_i + 0.20\,B_i$$
 
 ## 2. Kaggle Leaderboard Submissions
 
-| # | Method | Localization Masks | VLM Used? | Hardware / Speed | Kaggle LB | Notes |
-|---:|---|---|---|---|---:|---|
-| 1 | `SD3.5-Medium` Masked FlowEdit + Lab | Frozen DINOv2-L + SAM 2.1 | Yes (`Qwen2.5-VL-7B`) | Colab T4 (`fp16`) | `0.50234` | First clean end-to-end diffusion submission (99-train local `E = 0.1164`, `B = 0.9631`) |
-| 2 | **Ensemble:** `SD3.5` FlowEdit + `IP-Adapter-Plus` (`SDXL-Inpaint`) | Frozen DINOv2-L + SAM 2.1 | Yes (`Qwen2.5-VL-7B`) | Colab T4 (`fp16`, ~46 s/img) | **`0.51`** | Best LB so far; `IP-Adapter-Plus` won 6/8 on train ensemble (`score = 0.5868`, `E = 0.2011`, `B = 0.9961`) |
-| 3 | `VisualCloze-384` (`3col + 2col`, 4-bit NF4, 24 steps) + Lab | Part 1 LoRA + SAM 2.1 (`+2px` dilate) | **No (zero VLM)** | Colab L4 (`bf16`, ~70 s/img, 5.89 GB VRAM) | `0.49807` | 100% Slide-13 compliant; photorealistic on bold edits (`003`, `007`, `036`, `179`), but under-edited tiny `< 2%` & subtle masks |
+| # | Method | Localization Masks | VLM Used? | Pure Diffusion? | Hardware / Speed | Kaggle LB | Notes |
+|---:|---|---|---|---|---|---:|---|
+| 1 | `SD3.5-Medium` Masked FlowEdit + Lab | Frozen DINOv2-L + SAM 2.1 | Legacy 4-img *(saw `T`)* | No (`lab`) | Colab T4 (`fp16`) | `0.50234` | First end-to-end submission (99-train `E = 0.1164`, `B = 0.9631`) |
+| 2 | Ensemble: `SD3.5` FlowEdit + `IP-Adapter-Plus` (`SDXL-Inpaint`) | Frozen DINOv2-L + SAM 2.1 | Legacy 4-img *(saw `T`)* | No (`lab`) | Colab T4 (`fp16`) | `0.51000` | Previous best; superseded by single-model `FF v3` |
+| 3 | `VisualCloze-384` (`3col + 2col`, NF4, 24 steps) + Lab | Part 1 LoRA + SAM 2.1 (`+2px`) | **None (zero VLM)** | No (`lab`) | Colab L4 (`bf16`, 70 s/img, 5.89 GB) | `0.49807` | Strong on bold patterns (`003`, `036`, `179`), under-edited tiny `< 2%` masks |
+| 4 | **`FLUX.1-Fill + Redux v3` (`redux_vis + redux_hyb + text`, NF4, 24 steps)** | **Part 1 LoRA + SAM 2.1** | **Source-only `(S, S')` *(never sees `T`)*** | **Yes (`--no-lab`)** | **Colab L4 (`bf16`, ~92 s/img, 5.90 GB)** | **`0.53327`** | **NEW BEST (+0.0233 over prev ensemble)! Single model, 100% pure diffusion, 100% Slide-13 compliant, fits T4 (5.90 GB)** |
 
 ---
 
@@ -54,6 +55,25 @@ All runs below share the same 8 train examples (`example_002, 003, 004, 005, 007
 | `VisualCloze-384` (`FLUX.1-Fill-dev`, NF4) | Pure visual in-context (`2col` / `3col` grid) | **Yes (best visuals)** | *(3-ex subset below)* | — | **Kept** (`--backend visualcloze`); zero VLM |
 | `FLUX.1-Kontext-dev` (on T4) | Image + text | **No (NaN on T4 `fp16`)** | — | — | **Removed** — `fp16` NaN & `495 s/img` on T4 (needs L4 `bf16`) |
 | `FlowEdit + CLIP Grad` (`w = 0.14 / 0.25`) | Differentiable CLIP-delta loss | **No (adversarial speckles)** | `0.3686 / 0.4815` | `0.6693 / 0.7255` | **Rejected & removed** — visible CLIP artifacts + metric gaming |
+
+### `bench16` Controlled Benchmark (16 Train Examples: 8 Standard `half1` + 8 Hard/Large/Removal `half2`)
+
+All runs share the exact same Part 1 LoRA + SAM 2.1 masks (`L = 0.9344`, `mean_mask_iou = 0.7574`, `half1_L = 0.9568`, `half2_L = 0.9120`), Slide-13-compliant `--vlm-source-only` prompts (never showing `T` to the VLM), and 4-bit NF4 `bf16` (~5.90 GB VRAM after encoder unload).
+
+| Backend / Variant | Pure Diffusion? | `E_half1` | `score_half1` | `E_half2` | `score_half2` | **Mean `E`** | `B` | **Total Score** | Speed (L4) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `VisualCloze-384` (`3col + 2col`) | No (`lab`) | `0.1998` | `0.5852` | `0.1511` | `0.5129` | `0.1755` | `0.9050` | `0.5491` | 70 s/img |
+| `FLUX.1-Kontext` (`instruct`, `g=2.5, 4.0`) | No (`lab`) | `0.2292` | `0.5952` | `0.1968` | `0.5405` | `0.2130` | **`0.9051`** | `0.5678` | 111 s/img |
+| `FLUX.1-Fill + Redux v1` (`redux_vis + redux_hyb`) | No (`lab`) | `0.1846` | `0.5781` | **`0.2831`** | **`0.5603`** | **`0.2338`** | `0.8600` | **`0.5692`** | **72 s/img** |
+| **`FLUX.1-Fill + Redux v2`** (`redux_hyb + redux_soft + ff_text`) | **Yes (`--no-lab`)** | **`0.2304`** | **`0.6016`** | `0.2301` | `0.5334` | `0.2303` | `0.8600` | `0.5675` | 92 s/img |
+| **`FLUX.1-Fill + Redux v3`** (`redux_vis + redux_hyb + ff_text`) | **Yes (`--no-lab`)** | *(combines `v2` `ff_text` + `v1` `redux_vis`)* | — | — | — | — | — | **`0.53327` Kaggle LB** | 92 s/img |
+| *3-Way Ensemble (`FF v1 + FK + VC`)* | *No (`lab`)* | *`0.2900`* | *`0.6261`* | *`0.3065`* | *`0.5616`* | *`0.2983`* | *`0.8221`* | *`0.5939`* | *—* |
+
+- **Key `bench16` diagnostic:**
+  - `ff_text` (pure Slide-16 source-only T5+CLIP instruction in `FLUX.1-Fill-dev`) boosted `E_half1` by **+25%** (`0.1846 → 0.2304`) with **zero `lab_transfer`** (`example_003` `E = 0.69`, `example_009` `E = 0.49` vs `lab_transfer 0.29`!).
+  - `ff_redux_vis` (pure SigLIP visual `S'[MS]`) dominated `half2` (`E_half2 = 0.2831`, +44% over Kontext, +87% over VisualCloze).
+  - Combining the 3 winning modes (`["redux_vis", "redux_hyb", "text"]`, plus `["removal", "redux_vis"]` on removals) in **one single `FLUX.1-Fill-dev` model (`FF v3`, `--no-lab`)** jumped Kaggle LB to **`0.53327`**.
+  - Note on `B = 0.860` on `bench16`: 15/16 examples had `B ≈ 0.91–1.00`; the drop came almost entirely from dataset anomaly `example_147` (`MS = 49%` bunny body vs. `MT = 7%` scarf → `iou = 0.171`, `B = 0.16`).
 
 ### VisualCloze-384 Spot Checks (Train, `2col`, 16 steps, `bf16`)
 
@@ -86,8 +106,7 @@ All runs below share the same 8 train examples (`example_002, 003, 004, 005, 007
 
 ## 6. Highest-Leverage Next Experiments
 
-1. **Multi-image native *editing* diffusion model on L4 (`Qwen-Image-Edit-2509` or `FLUX.1-Kontext-dev`):**
-   - Unlike `VisualCloze` (trained mainly on depth/mask/style-to-image), `Qwen-Image-Edit-2509` natively takes `[S, S', T]` for editing, and `FLUX.1-Kontext-dev` now runs fast in native `bf16` on L4.
-2. **Fix VisualCloze on tiny masks:** Tighten `_small_mask_crop_box` (`min_side = 64` instead of `112`) and test `VisualClozePipeline-512` on L4 so tiny parts get ~4× more DiT tokens.
-3. **Pixel-based removal routing (no VLM):** Detect removals by comparing `S'[MS]` to its surrounding border ring, and route them to diffusion inpainting with a background-only prompt.
-4. **Stage 1 Localization Fusion:** Average normalized similarity maps of Part 1 LoRA + frozen `dinov2_vitl14_reg` before SAM 2.1 to combine LoRA's multi-component accuracy (`0.765`) with frozen DINOv2's tiny-part accuracy (`0.932`) and higher mask IoU (`0.720`).
+1. **Stage 1 Localization Fusion (`Part 1 LoRA + Frozen DINOv2-Large`):** Average normalized similarity maps before SAM 2.1 to combine LoRA's multi-component accuracy (`0.765`) with frozen DINOv2's tiny-part accuracy (`0.932`) and higher mask IoU (`0.720`) — improves both `L` and `E` + `B`.
+2. **Slide-13 Compliant Multi-Model Ensemble (if ensembles are desired later):** On `bench16`, combining `FF + FK + VC` raised `E` from `0.234 → 0.298` (`score_half1 = 0.6261`, projecting to `~0.56+` Kaggle LB) because all 3 models win on distinct edit types (`FF` removals/styles, `VC` geometric patterns, `FK` structure-preserving color/lighting).
+3. **Tighter zoom-crop (`min_side = 64`) on `VisualCloze-512`** to fix `VisualCloze`'s `< 2%` tiny-mask bottleneck.
+4. **Native multi-image editing model on L4 (`Qwen-Image-Edit-2509`):** Single model taking `[S, S', T]` directly for editing (zero VLM), though heavier than 12B FLUX on T4.
