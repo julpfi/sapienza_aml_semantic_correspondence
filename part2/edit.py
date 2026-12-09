@@ -283,7 +283,7 @@ def make_vlm_inputs(
 
 
 def parse_vlm_json(text: str) -> Dict[str, str]:
-    """Robustly extract {observed_change, src_prompt, edit_prompt, edit_type} from VLM output."""
+    """Robustly extract {observed_change, edit_instruction, src_prompt, edit_prompt, edit_type} from VLM output."""
     cleaned = text.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -299,7 +299,13 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
             etype = str(obj.get("edit_type", "other")).strip().lower()
             if etype not in {"color", "removal", "replace", "style", "none", "other"}:
                 etype = "other"
-            if src_p and ed_p:
+            if (src_p and ed_p) or inst or obs:
+                if not inst:
+                    inst = obs or ed_p
+                if not src_p:
+                    src_p = "A photograph of the object part."
+                if not ed_p:
+                    ed_p = inst or obs or "A modified photograph of the object part."
                 return {
                     "observed_change": obs,
                     "edit_instruction": inst,
@@ -310,11 +316,28 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
         except json.JSONDecodeError:
             pass
 
+    obs_m = re.search(r"observed_change[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
+    inst_m = re.search(r"edit_instruction[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     src_m = re.search(r"src_prompt[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     ed_m = re.search(r"edit_prompt[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
+    et_m = re.search(r"edit_type[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
+
+    obs = obs_m.group(1).strip() if obs_m else ""
+    inst = inst_m.group(1).strip() if inst_m else ""
     src_p = src_m.group(1).strip() if src_m else "A photograph of a scene."
-    ed_p = ed_m.group(1).strip() if ed_m else "A modified photograph of the scene."
-    return {"observed_change": "", "src_prompt": src_p, "edit_prompt": ed_p, "edit_type": "other"}
+    ed_p = ed_m.group(1).strip() if ed_m else (inst or obs or "A modified photograph of the scene.")
+    etype = et_m.group(1).strip().lower() if et_m else "other"
+    if etype not in {"color", "removal", "replace", "style", "none", "other"}:
+        etype = "other"
+    if not inst and (obs or ed_m):
+        inst = obs or ed_p
+    return {
+        "observed_change": obs,
+        "edit_instruction": inst,
+        "src_prompt": src_p,
+        "edit_prompt": ed_p,
+        "edit_type": etype,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -357,8 +380,12 @@ Step-by-step analysis (look VERY carefully at the bright un-dimmed region of Ima
    - "replace": the object/part in Image 1 was replaced by a DIFFERENT object or style.
    - "none": Image 1 and Image 2 look virtually identical.
 2. Write "observed_change": one factual sentence describing ONLY what visually changed from Image 1 to Image 2.
-3. Write "edit_instruction": one short, direct imperative command (6-18 words) that applies that EXACT change to the corresponding part of a new photo (specify exact color, pattern, or material; if removal, say "Remove the <part> and seamlessly fill with the surrounding background").
+3. Write "edit_instruction": one short, direct imperative command (6-18 words) to apply that EXACT visual change to the corresponding part of a new target photo:
+   - Use a GENERIC, category-agnostic part noun (e.g. "the eye", "the wing", "the wheel", "the visor", "the nose") without naming the specific animal/vehicle species, because the target photo may be a different subject.
+   - NEVER use "left", "right", or "one of the" (apply the change to the visible part type so symmetric/flipped subjects still match).
+   - Specify exact color/shade, pattern, or material (e.g. "bright cyan-blue", "black-and-white checkerboard pattern", "woven straw"). If removal, say "Remove the <generic part> completely and seamlessly fill with the surrounding natural background".
    - NEVER use words like "source", "target", "outline", "mask", "highlight", "dimmed", or "image 1/2".
+4. Write "src_prompt" and "edit_prompt": two short generic phrases describing that part BEFORE and AFTER the edit.
 
 Respond ONLY with valid JSON:
 {"edit_type": "...", "observed_change": "...", "edit_instruction": "...", "src_prompt": "...", "edit_prompt": "..."}"""
@@ -465,6 +492,7 @@ class _VlmEditDescriber:
         gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
         raw_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
         parsed = parse_vlm_json(raw_text)
+        parsed["source_only"] = bool(source_only)
         parsed["raw_vlm"] = raw_text.strip()
         return parsed
 
@@ -1466,7 +1494,7 @@ class _FluxKontextEditor:
         self,
         model_id: str = DEFAULT_FLUX_KONTEXT_MODEL,
         prompts_to_encode: Optional[Sequence[str]] = None,
-        edit_size: int = 512,
+        edit_size: int = 0,
         grid_panel_size: int = 384,
         device: str = "cuda",
         quant: str = "auto",
@@ -1492,7 +1520,6 @@ class _FluxKontextEditor:
             ) from exc
 
         self.model_id = model_id
-        self.edit_size = int(edit_size)
         self.grid_panel_size = int(grid_panel_size)
         self.device = device
         self.guidance_scale = float(guidance_scale)
@@ -1505,6 +1532,13 @@ class _FluxKontextEditor:
             dev_idx = torch.device(device).index or 0
             cc_major = torch.cuda.get_device_capability(dev_idx)[0]
             vram_gb = torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0 ** 3)
+
+        # FLUX.1-Kontext was trained near ~1 MP; auto-select 768 on native bf16 GPUs (L4/A100)
+        # where T5/CLIP unloading leaves >15 GB free VRAM, and 512 on T4/CPU unless overridden.
+        if int(edit_size) > 0:
+            self.edit_size = int(edit_size)
+        else:
+            self.edit_size = 768 if (is_cuda and cc_major >= 8 and vram_gb >= 18.0) else 512
 
         if dtype_mode == "fp16":
             self.dtype = torch.float16
@@ -1622,8 +1656,8 @@ class _FluxKontextEditor:
             print("[edit/flux_kontext] Ready!", flush=True)
 
     @staticmethod
-    def _tight_crop_box(mask_bool: np.ndarray, max_area_frac: float = 0.12, min_side: int = 64) -> Optional[Tuple[int, int, int, int]]:
-        """Tighter square context crop (min_side=64) so tiny <2% parts fill ~20-30% of the panel."""
+    def _tight_crop_box(mask_bool: np.ndarray, max_area_frac: float = 0.15, min_side: int = 64) -> Optional[Tuple[int, int, int, int]]:
+        """Square context crop (min_side=64) that preserves zooming on both tiny single blobs and multi-component masks."""
         m = np.asarray(mask_bool, dtype=bool)
         if not m.any() or float(m.mean()) >= max_area_frac:
             return None
@@ -1631,8 +1665,10 @@ class _FluxKontextEditor:
         x0, x1 = int(xs.min()), int(xs.max())
         y0, y1 = int(ys.min()), int(ys.max())
         bw, bh = x1 - x0 + 1, y1 - y0 + 1
-        side = max(int(min_side), int(round(max(bw, bh) * 2.8)))
-        if side >= int(0.85 * IMAGE_SIZE):
+        span = max(bw, bh)
+        pad = max(22, int(round(0.30 * span)))
+        side = max(int(min_side), span + 2 * pad)
+        if side >= int(0.92 * IMAGE_SIZE):
             return None
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         left = max(0, min(IMAGE_SIZE - side, cx - side // 2))
@@ -1667,12 +1703,12 @@ class _FluxKontextEditor:
         ms_bool = np.asarray(MS, dtype=bool)
         mt_bool = np.asarray(MT_pred, dtype=bool)
 
-        crop_t = self._tight_crop_box(mt_bool, max_area_frac=0.12, min_side=64)
+        crop_t = self._tight_crop_box(mt_bool, max_area_frac=0.15, min_side=64)
         gs = float(guidance_scale if guidance_scale is not None else self.guidance_scale)
         gen = torch.Generator("cpu").manual_seed(int(seed))
 
         if mode == "grid":
-            crop_s = self._tight_crop_box(ms_bool, max_area_frac=0.12, min_side=64)
+            crop_s = self._tight_crop_box(ms_bool, max_area_frac=0.15, min_side=64)
             S_in = S_rgb.crop(crop_s) if crop_s is not None else S_rgb
             Sp_in = Sp_rgb.crop(crop_s) if crop_s is not None else Sp_rgb
             T_in = T_rgb.crop(crop_t) if crop_t is not None else T_rgb
@@ -1806,9 +1842,21 @@ def run_prompt_pass(
     if limit > 0:
         examples = examples[:limit]
 
-    todo = [(ex_id, ex_path) for ex_id, ex_path in examples if ex_id not in prompts]
+    def _needs_regen(ex_id: str) -> bool:
+        if ex_id not in prompts:
+            return True
+        entry = prompts[ex_id]
+        if source_only:
+            # Never reuse target-annotated prompts or broken fallback strings in source_only mode
+            if entry.get("source_only") is not True:
+                return True
+            if not str(entry.get("edit_instruction", "")).strip():
+                return True
+        return False
+
+    todo = [(ex_id, ex_path) for ex_id, ex_path in examples if _needs_regen(ex_id)]
     if not todo:
-        print(f"[edit/prompts] All {len(examples)} prompts already cached in {p_path}.")
+        print(f"[edit/prompts] All {len(examples)} prompts already cached in {p_path} (source_only={source_only}).")
         return prompts
 
     vlm = _VlmEditDescriber(model_id=vlm_model, device=dev)
@@ -1849,8 +1897,9 @@ def run_edit_pass(
     vc_modes: Sequence[str] = ("3col", "2col"),
     vc_guidance: float = 30.0,
     fk_model: str = DEFAULT_FLUX_KONTEXT_MODEL,
-    fk_modes: Sequence[str] = ("instruct", "grid"),
-    fk_guidance: float = 2.5,
+    fk_modes: Sequence[str] = ("instruct",),
+    fk_guidance: float | Sequence[float] = (2.5, 4.0),
+    fk_size: int = 0,
     ip_scale: float = 0.70,
     edit_size: int = 512,
     num_steps: int = 32,
@@ -1918,10 +1967,18 @@ def run_edit_pass(
         )
         active_model_name = f"{visualcloze_model} (quant={editor.quant}, modes={list(vc_modes)})"
     elif backend == "flux_kontext":
+        fk_scales = (
+            [float(fk_guidance)]
+            if isinstance(fk_guidance, (int, float))
+            else [float(g) for g in fk_guidance]
+        ) or [2.5]
         fk_prompts = []
         if "instruct" in fk_modes:
+            non_compliant = []
             for ex_id, _ in examples:
                 pinfo = prompts.get(ex_id, {})
+                if pinfo and pinfo.get("source_only") is not True:
+                    non_compliant.append(ex_id)
                 instr = str(
                     pinfo.get("edit_instruction")
                     or pinfo.get("observed_change")
@@ -1930,17 +1987,26 @@ def run_edit_pass(
                 ).strip()
                 if instr:
                     fk_prompts.append(instr)
+            if non_compliant:
+                print(
+                    f"[edit/flux_kontext] WARNING: {len(non_compliant)} cached prompts lack source_only=True "
+                    f"(e.g. {non_compliant[:3]}). Re-run with --stage all or --stage prompts --vlm-source-only for strict Slide-13 compliance!",
+                    flush=True,
+                )
         editor = _FluxKontextEditor(
             model_id=fk_model,
             prompts_to_encode=fk_prompts,
-            edit_size=edit_size,
+            edit_size=fk_size,
             grid_panel_size=vc_resolution,
             device=dev,
             quant=vc_quant,
             dtype_mode=vc_dtype,
-            guidance_scale=fk_guidance,
+            guidance_scale=fk_scales[0],
         )
-        active_model_name = f"{fk_model} (quant={editor.quant}, modes={list(fk_modes)})"
+        active_model_name = (
+            f"{fk_model} (size={editor.edit_size}, quant={editor.quant}, "
+            f"modes={list(fk_modes)}, guidance={fk_scales})"
+        )
     elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
             edit_size=edit_size,
@@ -2034,24 +2100,30 @@ def run_edit_pass(
                         or pinfo.get("edit_prompt")
                         or ""
                     ).strip()
-                    for k_idx, mode in enumerate(fk_modes):
-                        raw_ed = editor.edit(
-                            S=ex["S"],
-                            Sp=ex["Sp"],
-                            MS=ex["MS"],
-                            T=ex["T"],
-                            MT_pred=mt_pred,
-                            instruction=instr,
-                            mode=str(mode),
-                            num_steps=num_steps,
-                            guidance_scale=fk_guidance,
-                            seed=seed + 1000 * k_idx + idx,
-                        )
-                        if raw_ed is None:
-                            continue
-                        comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
-                        cand_names.append(f"fk_{mode}")
-                        cand_imgs.append(comp_ed)
+                    fk_cand_idx = 0
+                    for mode in fk_modes:
+                        mode_str = str(mode)
+                        scales_for_mode = fk_scales if mode_str == "instruct" else [fk_scales[0]]
+                        for g_val in scales_for_mode:
+                            raw_ed = editor.edit(
+                                S=ex["S"],
+                                Sp=ex["Sp"],
+                                MS=ex["MS"],
+                                T=ex["T"],
+                                MT_pred=mt_pred,
+                                instruction=instr,
+                                mode=mode_str,
+                                num_steps=num_steps,
+                                guidance_scale=g_val,
+                                seed=seed + 1000 * fk_cand_idx + idx,
+                            )
+                            fk_cand_idx += 1
+                            if raw_ed is None:
+                                continue
+                            comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
+                            tag = f"fk_{mode_str}_g{g_val:.1f}" if len(scales_for_mode) > 1 else f"fk_{mode_str}"
+                            cand_names.append(tag)
+                            cand_imgs.append(comp_ed)
                 else:
                     for k_idx, tmax in enumerate(t_max_list):
                         if backend == "ipadapter":
@@ -2314,8 +2386,9 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--vc-modes", nargs="+", choices=["3col", "2col"], default=["3col", "2col"], help="VisualCloze grid layouts to generate and rerank")
     parser.add_argument("--vc-guidance", type=float, default=30.0, help="VisualCloze guidance scale (FLUX-Fill default: 30.0)")
     parser.add_argument("--fk-model", default=DEFAULT_FLUX_KONTEXT_MODEL, help="FLUX.1-Kontext HF model id")
-    parser.add_argument("--fk-modes", nargs="+", choices=["instruct", "grid"], default=["instruct", "grid"], help="FLUX.1-Kontext modes to generate and rerank")
-    parser.add_argument("--fk-guidance", type=float, default=2.5, help="FLUX.1-Kontext guidance scale (default: 2.5)")
+    parser.add_argument("--fk-modes", nargs="+", choices=["instruct", "grid"], default=["instruct"], help="FLUX.1-Kontext modes (default: instruct only; grid is optional)")
+    parser.add_argument("--fk-guidance", type=float, nargs="+", default=[2.5, 4.0], help="FLUX.1-Kontext guidance scale(s) for Best-of-K reranking (default: 2.5 4.0)")
+    parser.add_argument("--fk-size", type=int, default=0, help="FLUX.1-Kontext inference size (0=auto: 768 on L4/A100, 512 on T4; or 1024)")
     parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=28)
@@ -2387,6 +2460,7 @@ def main(argv: Optional[Sequence[str]] = None):
             fk_model=args.fk_model,
             fk_modes=args.fk_modes,
             fk_guidance=args.fk_guidance,
+            fk_size=args.fk_size,
             ip_scale=args.ip_scale,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
