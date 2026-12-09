@@ -2084,22 +2084,20 @@ class _FluxFillReduxEditor:
 
                     ps = str(p_str).strip()
                     if use_text_prompts and ps and ps in txt_cache:
+                        # NOTE: FluxPriorReduxPipeline silently OVERWRITES passed prompt_embeds with zeros
+                        # when its text encoders are not loaded, so we build the hybrid manually:
+                        # Redux output = cat([zeros(512 text tokens), image_tokens]) * scale, pooled = zeros.
+                        # Hybrid = cat([T5 text tokens, image_tokens]), pooled = CLIP text pooled.
                         t_pe_cpu, t_pool_cpu = txt_cache[ps]
-                        t_pe = t_pe_cpu.to(device=self._target_dev, dtype=self.dtype)
-                        t_pool = t_pool_cpu.to(device=self._target_dev, dtype=self.dtype)
-                        try:
-                            out_hyb = redux_pipe(
-                                image=ref_img,
-                                prompt_embeds=t_pe,
-                                pooled_prompt_embeds=t_pool,
-                                prompt_embeds_scale=self.redux_scale,
-                                pooled_prompt_embeds_scale=self.redux_scale,
-                            )
-                            hyb_pe = out_hyb.prompt_embeds.detach().cpu()
-                            hyb_pool = out_hyb.pooled_prompt_embeds.detach().cpu()
-                        except Exception:
-                            hyb_pe = torch.cat([t_pe_cpu, vis_pe], dim=1)
-                            hyb_pool = t_pool_cpu + vis_pool
+                        n_txt = int(t_pe_cpu.shape[1])
+                        n_img = int(vis_pe.shape[1]) - 512
+                        img_tok = vis_pe[:, -n_img:, :] if n_img > 0 else vis_pe
+                        hyb_pe = torch.cat(
+                            [t_pe_cpu.to(dtype=vis_pe.dtype) * self.redux_scale, img_tok], dim=1
+                        )
+                        hyb_pool = t_pool_cpu.to(dtype=vis_pool.dtype) * self.redux_scale
+                        if n_txt <= 0:
+                            hyb_pe, hyb_pool = vis_pe, vis_pool
                         self._hyb_cache[ex_id] = (hyb_pe, hyb_pool)
 
             del redux_pipe
