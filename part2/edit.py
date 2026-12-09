@@ -56,6 +56,7 @@ DEFAULT_FLOW_MODEL = "stabilityai/stable-diffusion-3.5-medium"
 DEFAULT_IPADAPTER_BASE = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 DEFAULT_IPADAPTER_REPO = "h94/IP-Adapter"
 DEFAULT_VISUALCLOZE_MODEL = "VisualCloze/VisualClozePipeline-384"
+DEFAULT_FLUX_KONTEXT_MODEL = "black-forest-labs/FLUX.1-Kontext-dev"
 
 
 def _erode_mask(mask_bool: np.ndarray, radius: int = 2) -> np.ndarray:
@@ -343,6 +344,26 @@ Respond ONLY with valid JSON:
 {"edit_type": "...", "observed_change": "...", "edit_instruction": "...", "src_prompt": "...", "edit_prompt": "..."}"""
 
 
+VLM_SOURCE_ONLY_INSTRUCTION = """You are writing a short, exact image-editing instruction for a diffusion model.
+You are given 2 zoomed images of the SAME region in a source photo:
+- Image 1 (BEFORE): zoomed view of a part BEFORE an edit.
+- Image 2 (AFTER): zoomed view of the EXACT SAME region AFTER the edit.
+
+Step-by-step analysis (look VERY carefully at the bright un-dimmed region of Image 1 vs Image 2):
+1. First decide WHICH category the edit from Image 1 -> Image 2 belongs to:
+   - "removal": the object/part visible in Image 1 DISAPPEARED in Image 2 and was replaced by background.
+   - "color": the same object/part is still there in Image 2, only its color, brightness, or tint changed.
+   - "style": the same object/part is still there, but its texture, pattern, or material changed (e.g. checkered, striped, metallic, woven).
+   - "replace": the object/part in Image 1 was replaced by a DIFFERENT object or style.
+   - "none": Image 1 and Image 2 look virtually identical.
+2. Write "observed_change": one factual sentence describing ONLY what visually changed from Image 1 to Image 2.
+3. Write "edit_instruction": one short, direct imperative command (6-18 words) that applies that EXACT change to the corresponding part of a new photo (specify exact color, pattern, or material; if removal, say "Remove the <part> and seamlessly fill with the surrounding background").
+   - NEVER use words like "source", "target", "outline", "mask", "highlight", "dimmed", or "image 1/2".
+
+Respond ONLY with valid JSON:
+{"edit_type": "...", "observed_change": "...", "edit_instruction": "...", "src_prompt": "...", "edit_prompt": "..."}"""
+
+
 class _VlmEditDescriber:
     """Loads Qwen2.5-VL (4-bit if bitsandbytes available, else fp16) to infer matched prompts."""
 
@@ -392,30 +413,47 @@ class _VlmEditDescriber:
         MS: np.ndarray,
         T: Image.Image,
         MT_pred: np.ndarray,
+        source_only: bool = False,
     ) -> Dict[str, str]:
         import torch
 
         imgs = make_vlm_inputs(S, Sp, MS, T, MT_pred)
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Image 1 (BEFORE):"},
-                    {"type": "image", "image": imgs[0]},
-                    {"type": "text", "text": "Image 2 (AFTER):"},
-                    {"type": "image", "image": imgs[1]},
-                    {"type": "text", "text": "Image 3 (TARGET):"},
-                    {"type": "image", "image": imgs[2]},
-                    {"type": "text", "text": "Image 4 (TARGET PART):"},
-                    {"type": "image", "image": imgs[3]},
-                    {"type": "text", "text": VLM_SYSTEM_INSTRUCTION},
-                ],
-            }
-        ]
+        if source_only:
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Image 1 (BEFORE):"},
+                        {"type": "image", "image": imgs[0]},
+                        {"type": "text", "text": "Image 2 (AFTER):"},
+                        {"type": "image", "image": imgs[1]},
+                        {"type": "text", "text": VLM_SOURCE_ONLY_INSTRUCTION},
+                    ],
+                }
+            ]
+            pil_inputs = [imgs[0], imgs[1]]
+        else:
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Image 1 (BEFORE):"},
+                        {"type": "image", "image": imgs[0]},
+                        {"type": "text", "text": "Image 2 (AFTER):"},
+                        {"type": "image", "image": imgs[1]},
+                        {"type": "text", "text": "Image 3 (TARGET):"},
+                        {"type": "image", "image": imgs[2]},
+                        {"type": "text", "text": "Image 4 (TARGET PART):"},
+                        {"type": "image", "image": imgs[3]},
+                        {"type": "text", "text": VLM_SYSTEM_INSTRUCTION},
+                    ],
+                }
+            ]
+            pil_inputs = imgs
         prompt_text = self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
-        inputs = self.processor(text=[prompt_text], images=imgs, return_tensors="pt")
+        inputs = self.processor(text=[prompt_text], images=pil_inputs, return_tensors="pt")
         inputs = {k: v.to(self.model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
         with torch.no_grad():
@@ -1411,6 +1449,312 @@ class _VisualClozeEditor:
         return gen_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
 
+class _FluxKontextEditor:
+    """FLUX.1-Kontext-dev editor supporting BOTH Slide-16 instruction editing and 2x2 visual grid editing.
+
+    Uses the exact 4-bit NF4 + pre-encode/unload T5-XXL & CLIP-L recipe (~5.9 GB VRAM),
+    so it runs cleanly on both Colab L4 (~10-15 s/img, native bf16) and T4 / 2x T4 (~2 min/img, bf16).
+    """
+
+    GRID_PROMPT = (
+        "Edit only the bottom-right image in this 2x2 grid so it undergoes the exact same "
+        "local visual change shown from the top-left image to the top-right image, keeping "
+        "the top row and bottom-left image completely unchanged."
+    )
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_FLUX_KONTEXT_MODEL,
+        prompts_to_encode: Optional[Sequence[str]] = None,
+        edit_size: int = 512,
+        grid_panel_size: int = 384,
+        device: str = "cuda",
+        quant: str = "auto",
+        dtype_mode: str = "auto",
+        guidance_scale: float = 2.5,
+    ):
+        import torch
+
+        try:
+            from diffusers import (
+                BitsAndBytesConfig as DiffusersBnbConfig,
+                FluxKontextPipeline,
+                FluxTransformer2DModel,
+            )
+            from transformers import (
+                BitsAndBytesConfig as TransformersBnbConfig,
+                T5EncoderModel,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "FluxKontextPipeline requires diffusers>=0.34, transformers, accelerate, and bitsandbytes. "
+                "Install with: pip install -U diffusers transformers accelerate bitsandbytes"
+            ) from exc
+
+        self.model_id = model_id
+        self.edit_size = int(edit_size)
+        self.grid_panel_size = int(grid_panel_size)
+        self.device = device
+        self.guidance_scale = float(guidance_scale)
+
+        is_cuda = device.startswith("cuda") and torch.cuda.is_available()
+        dev_idx = 0
+        cc_major = 0
+        vram_gb = 0.0
+        if is_cuda:
+            dev_idx = torch.device(device).index or 0
+            cc_major = torch.cuda.get_device_capability(dev_idx)[0]
+            vram_gb = torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0 ** 3)
+
+        if dtype_mode == "fp16":
+            self.dtype = torch.float16
+        elif dtype_mode == "bf16":
+            self.dtype = torch.bfloat16
+        else:
+            self.dtype = torch.bfloat16 if is_cuda else torch.float32
+
+        if quant == "auto":
+            active_quant = "none" if (not is_cuda or vram_gb >= 36.0) else "nf4"
+        else:
+            active_quant = quant
+        self.quant = active_quant
+
+        print(
+            f"[edit/flux_kontext] Loading {model_id} (size={self.edit_size}, quant={active_quant}, "
+            f"dtype={self.dtype}, device={device}, cc={cc_major}.x, vram={vram_gb:.1f}GB)...",
+            flush=True,
+        )
+
+        if is_cuda and active_quant in ("nf4", "int8"):
+            dev_map = {"": dev_idx}
+            t5_q = TransformersBnbConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=self.dtype,
+            )
+            if active_quant == "nf4":
+                dit_q = DiffusersBnbConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=self.dtype,
+                )
+            else:
+                dit_q = DiffusersBnbConfig(load_in_8bit=True)
+
+            print("[edit/flux_kontext] Loading quantized T5-XXL text_encoder_2...", flush=True)
+            text_encoder_2 = T5EncoderModel.from_pretrained(
+                model_id,
+                subfolder="text_encoder_2",
+                quantization_config=t5_q,
+                torch_dtype=self.dtype,
+                device_map=dev_map,
+                low_cpu_mem_usage=True,
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            print(f"[edit/flux_kontext] Loading quantized FluxTransformer2DModel ({active_quant})...", flush=True)
+            transformer = FluxTransformer2DModel.from_pretrained(
+                model_id,
+                subfolder="transformer",
+                quantization_config=dit_q,
+                torch_dtype=self.dtype,
+                device_map=dev_map,
+                low_cpu_mem_usage=True,
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            self.pipe = FluxKontextPipeline.from_pretrained(
+                model_id,
+                text_encoder_2=text_encoder_2,
+                transformer=transformer,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+            target_dev = torch.device(f"cuda:{dev_idx}")
+            for comp in self.pipe.components.values():
+                if isinstance(comp, torch.nn.Module):
+                    if getattr(comp, "is_loaded_in_4bit", False) or getattr(comp, "is_loaded_in_8bit", False):
+                        continue
+                    comp.to(device=target_dev, dtype=self.dtype)
+        else:
+            self.pipe = FluxKontextPipeline.from_pretrained(
+                model_id,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+            target_dev = torch.device(f"cuda:{dev_idx}") if is_cuda else torch.device("cpu")
+            self.pipe.to(target_dev)
+
+        if getattr(self.pipe, "vae", None) is not None:
+            try:
+                self.pipe.vae.enable_slicing()
+                self.pipe.vae.enable_tiling()
+            except Exception:
+                pass
+
+        # Pre-encode ALL unique prompts once and unload T5-XXL + CLIP-L (~3.1 GB freed -> ~5.9 GB VRAM!)
+        self._embed_cache: Dict[str, Tuple[object, object]] = {}
+        self._target_dev = target_dev
+        unique_prompts = list(dict.fromkeys([self.GRID_PROMPT] + [str(p).strip() for p in (prompts_to_encode or []) if str(p).strip()]))
+        if is_cuda and unique_prompts:
+            print(f"[edit/flux_kontext] Pre-encoding {len(unique_prompts)} unique prompts & unloading text encoders...", flush=True)
+            with torch.inference_mode():
+                for p in unique_prompts:
+                    pe, pool, _ = self.pipe.encode_prompt(
+                        prompt=p,
+                        prompt_2=p,
+                        device=target_dev,
+                        max_sequence_length=512,
+                    )
+                    self._embed_cache[p] = (pe.detach().cpu(), pool.detach().cpu())
+            self.pipe.register_modules(text_encoder=None, text_encoder_2=None)
+            if "text_encoder_2" in locals():
+                del text_encoder_2
+            gc.collect()
+            torch.cuda.empty_cache()
+            alloc_gb = torch.cuda.memory_allocated(target_dev) / (1024.0 ** 3)
+            print(f"[edit/flux_kontext] Ready (text encoders unloaded)! GPU allocated: {alloc_gb:.2f} GB", flush=True)
+        else:
+            print("[edit/flux_kontext] Ready!", flush=True)
+
+    @staticmethod
+    def _tight_crop_box(mask_bool: np.ndarray, max_area_frac: float = 0.12, min_side: int = 64) -> Optional[Tuple[int, int, int, int]]:
+        """Tighter square context crop (min_side=64) so tiny <2% parts fill ~20-30% of the panel."""
+        m = np.asarray(mask_bool, dtype=bool)
+        if not m.any() or float(m.mean()) >= max_area_frac:
+            return None
+        ys, xs = np.nonzero(m)
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        side = max(int(min_side), int(round(max(bw, bh) * 2.8)))
+        if side >= int(0.85 * IMAGE_SIZE):
+            return None
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        left = max(0, min(IMAGE_SIZE - side, cx - side // 2))
+        top = max(0, min(IMAGE_SIZE - side, cy - side // 2))
+        return left, top, left + side, top + side
+
+    def _get_embeds(self, prompt: str):
+        p = str(prompt).strip()
+        if p in self._embed_cache:
+            pe, pool = self._embed_cache[p]
+            return pe.to(device=self._target_dev, dtype=self.dtype), pool.to(device=self._target_dev, dtype=self.dtype)
+        return None, None
+
+    def edit(
+        self,
+        S: Image.Image,
+        Sp: Image.Image,
+        MS: np.ndarray,
+        T: Image.Image,
+        MT_pred: np.ndarray,
+        instruction: str = "",
+        mode: str = "instruct",
+        num_steps: int = 24,
+        guidance_scale: Optional[float] = None,
+        seed: int = 42,
+    ) -> Optional[Image.Image]:
+        import torch
+
+        S_rgb = S.convert("RGB")
+        Sp_rgb = Sp.convert("RGB")
+        T_rgb = T.convert("RGB")
+        ms_bool = np.asarray(MS, dtype=bool)
+        mt_bool = np.asarray(MT_pred, dtype=bool)
+
+        crop_t = self._tight_crop_box(mt_bool, max_area_frac=0.12, min_side=64)
+        gs = float(guidance_scale if guidance_scale is not None else self.guidance_scale)
+        gen = torch.Generator("cpu").manual_seed(int(seed))
+
+        if mode == "grid":
+            crop_s = self._tight_crop_box(ms_bool, max_area_frac=0.12, min_side=64)
+            S_in = S_rgb.crop(crop_s) if crop_s is not None else S_rgb
+            Sp_in = Sp_rgb.crop(crop_s) if crop_s is not None else Sp_rgb
+            T_in = T_rgb.crop(crop_t) if crop_t is not None else T_rgb
+
+            p_sz = self.grid_panel_size
+            grid_sz = p_sz * 2
+            canvas = Image.new("RGB", (grid_sz, grid_sz))
+            canvas.paste(S_in.resize((p_sz, p_sz), Image.Resampling.BICUBIC), (0, 0))
+            canvas.paste(Sp_in.resize((p_sz, p_sz), Image.Resampling.BICUBIC), (p_sz, 0))
+            T_rs = T_in.resize((p_sz, p_sz), Image.Resampling.BICUBIC)
+            canvas.paste(T_rs, (0, p_sz))
+            canvas.paste(T_rs, (p_sz, p_sz))
+
+            pe, pool = self._get_embeds(self.GRID_PROMPT)
+            call_kwargs: Dict[str, object] = {
+                "image": canvas,
+                "height": grid_sz,
+                "width": grid_sz,
+                "max_area": grid_sz * grid_sz,
+                "_auto_resize": False,
+                "guidance_scale": gs,
+                "num_inference_steps": int(num_steps),
+                "generator": gen,
+            }
+            if pe is not None:
+                call_kwargs["prompt_embeds"] = pe
+                call_kwargs["pooled_prompt_embeds"] = pool
+            else:
+                call_kwargs["prompt"] = self.GRID_PROMPT
+
+            with torch.inference_mode():
+                out = self.pipe(**call_kwargs)
+            full_grid = out.images[0].convert("RGB")
+            del out
+            if self.device.startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gw, gh = full_grid.size
+            gen_img = full_grid.crop((gw // 2, gh // 2, gw, gh))
+        else:
+            prompt = str(instruction).strip()
+            if not prompt:
+                return None
+            T_in = T_rgb.crop(crop_t) if crop_t is not None else T_rgb
+            img_in = T_in.resize((self.edit_size, self.edit_size), Image.Resampling.BICUBIC)
+
+            pe, pool = self._get_embeds(prompt)
+            call_kwargs = {
+                "image": img_in,
+                "height": self.edit_size,
+                "width": self.edit_size,
+                "max_area": self.edit_size * self.edit_size,
+                "_auto_resize": False,
+                "guidance_scale": gs,
+                "num_inference_steps": int(num_steps),
+                "generator": gen,
+            }
+            if pe is not None:
+                call_kwargs["prompt_embeds"] = pe
+                call_kwargs["pooled_prompt_embeds"] = pool
+            else:
+                call_kwargs["prompt"] = prompt
+
+            with torch.inference_mode():
+                out = self.pipe(**call_kwargs)
+            gen_img = out.images[0].convert("RGB")
+            del out
+            if self.device.startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        if not _VisualClozeEditor._is_valid_image(gen_img):
+            print(f"[edit/flux_kontext] WARNING: invalid/constant output for mode={mode}, seed={seed}; skipping.", flush=True)
+            return None
+
+        if crop_t is not None:
+            x0, y0, x1, y1 = crop_t
+            full = T_rgb.copy()
+            patch = gen_img.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
+            full.paste(patch, (x0, y0))
+            return full
+        return gen_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+
+
 # ---------------------------------------------------------------------------
 # End-to-End Pass 1 & Pass 2 Orchestration
 # ---------------------------------------------------------------------------
@@ -1437,6 +1781,7 @@ def run_prompt_pass(
     loc_dir: str | Path,
     prompts_path: str | Path,
     vlm_model: str = DEFAULT_VLM_MODEL,
+    source_only: bool = False,
     limit: int = 0,
     only_ids: Optional[Sequence[str]] = None,
     device: Optional[str] = None,
@@ -1473,7 +1818,7 @@ def run_prompt_pass(
             ex = load_example(ex_path)
             mt_pred, _ = _load_loc_prediction(loc_root, ex_id)
             stats = source_edit_stats(ex["S"], ex["Sp"], ex["MS"])
-            info = vlm.describe(ex["S"], ex["Sp"], ex["MS"], ex["T"], mt_pred)
+            info = vlm.describe(ex["S"], ex["Sp"], ex["MS"], ex["T"], mt_pred, source_only=source_only)
             prompts[ex_id] = {**info, **stats}
             # Persist incrementally so Colab disconnects never lose work
             if idx % 5 == 0 or idx == len(todo):
@@ -1503,6 +1848,9 @@ def run_edit_pass(
     vc_dtype: str = "auto",
     vc_modes: Sequence[str] = ("3col", "2col"),
     vc_guidance: float = 30.0,
+    fk_model: str = DEFAULT_FLUX_KONTEXT_MODEL,
+    fk_modes: Sequence[str] = ("instruct", "grid"),
+    fk_guidance: float = 2.5,
     ip_scale: float = 0.70,
     edit_size: int = 512,
     num_steps: int = 32,
@@ -1522,7 +1870,7 @@ def run_edit_pass(
     resume: bool = False,
     device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Pass 2: VisualCloze, Masked FlowEdit, or IP-Adapter-Plus + Lab candidate + CLIP reranking."""
+    """Pass 2: VisualCloze, FLUX.1-Kontext, Masked FlowEdit, or IP-Adapter-Plus + CLIP reranking."""
     import torch
 
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -1531,13 +1879,16 @@ def run_edit_pass(
     out_root.mkdir(parents=True, exist_ok=True)
 
     # Defaults tuned per backend while preserving backward compatibility
-    eff_dilate_px = int(mask_dilate_px) if mask_dilate_px is not None else (2 if backend == "visualcloze" else 0)
-    eff_robust_rerank = bool(robust_rerank) if robust_rerank is not None else (backend == "visualcloze")
+    eff_dilate_px = int(mask_dilate_px) if mask_dilate_px is not None else (2 if backend in ("visualcloze", "flux_kontext") else 0)
+    eff_robust_rerank = bool(robust_rerank) if robust_rerank is not None else (backend in ("visualcloze", "flux_kontext"))
 
+    needs_prompts = (backend not in ("visualcloze", "flux_kontext")) or (
+        backend == "flux_kontext" and ("instruct" in fk_modes)
+    )
     prompts: Dict[str, Dict[str, object]] = {}
-    if backend != "visualcloze":
+    if needs_prompts:
         if prompts_path is None:
-            raise FileNotFoundError("Missing prompts_path for text-conditioned backend.")
+            raise FileNotFoundError("Missing prompts_path for instruction/text-conditioned backend.")
         p_path = Path(prompts_path)
         if not p_path.is_file():
             raise FileNotFoundError(f"Missing prompts file: {p_path}. Run --stage prompts first.")
@@ -1566,6 +1917,30 @@ def run_edit_pass(
             guidance_scale=vc_guidance,
         )
         active_model_name = f"{visualcloze_model} (quant={editor.quant}, modes={list(vc_modes)})"
+    elif backend == "flux_kontext":
+        fk_prompts = []
+        if "instruct" in fk_modes:
+            for ex_id, _ in examples:
+                pinfo = prompts.get(ex_id, {})
+                instr = str(
+                    pinfo.get("edit_instruction")
+                    or pinfo.get("observed_change")
+                    or pinfo.get("edit_prompt")
+                    or ""
+                ).strip()
+                if instr:
+                    fk_prompts.append(instr)
+        editor = _FluxKontextEditor(
+            model_id=fk_model,
+            prompts_to_encode=fk_prompts,
+            edit_size=edit_size,
+            grid_panel_size=vc_resolution,
+            device=dev,
+            quant=vc_quant,
+            dtype_mode=vc_dtype,
+            guidance_scale=fk_guidance,
+        )
+        active_model_name = f"{fk_model} (quant={editor.quant}, modes={list(fk_modes)})"
     elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
             edit_size=edit_size,
@@ -1651,6 +2026,31 @@ def run_edit_pass(
                             continue
                         comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
                         cand_names.append(f"vc_{mode}")
+                        cand_imgs.append(comp_ed)
+                elif backend == "flux_kontext":
+                    instr = str(
+                        pinfo.get("edit_instruction")
+                        or pinfo.get("observed_change")
+                        or pinfo.get("edit_prompt")
+                        or ""
+                    ).strip()
+                    for k_idx, mode in enumerate(fk_modes):
+                        raw_ed = editor.edit(
+                            S=ex["S"],
+                            Sp=ex["Sp"],
+                            MS=ex["MS"],
+                            T=ex["T"],
+                            MT_pred=mt_pred,
+                            instruction=instr,
+                            mode=str(mode),
+                            num_steps=num_steps,
+                            guidance_scale=fk_guidance,
+                            seed=seed + 1000 * k_idx + idx,
+                        )
+                        if raw_ed is None:
+                            continue
+                        comp_ed = composite_with_background(raw_ed, ex["T"], comp_mask, feather_px=feather_px)
+                        cand_names.append(f"fk_{mode}")
                         cand_imgs.append(comp_ed)
                 else:
                     for k_idx, tmax in enumerate(t_max_list):
@@ -1903,15 +2303,19 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--out-dir", required=True, help="Output directory for edited predictions")
     parser.add_argument("--ensemble-dirs", nargs="+", default=None, help="Saved prediction dirs to ensemble (for --stage ensemble)")
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
-    parser.add_argument("--backend", choices=["flowedit", "ipadapter", "visualcloze"], default="flowedit", help="Editing backend for Pass 2")
+    parser.add_argument("--backend", choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext"], default="flowedit", help="Editing backend for Pass 2")
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
+    parser.add_argument("--vlm-source-only", action="store_true", help="Restrict VLM to (S, Sp, MS) only (never shows T; 100%% Slide-13 compliant)")
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
     parser.add_argument("--visualcloze-model", default=DEFAULT_VISUALCLOZE_MODEL, help="VisualCloze HF model id (384 or 512)")
-    parser.add_argument("--vc-resolution", type=int, default=384, help="VisualCloze grid cell resolution (384 or 512)")
-    parser.add_argument("--vc-quant", choices=["auto", "nf4", "int8", "none"], default="auto", help="Quantization for VisualCloze (nf4 fits T4 & L4)")
-    parser.add_argument("--vc-dtype", choices=["auto", "bf16", "fp16"], default="auto", help="Compute dtype for VisualCloze (default bf16 avoids FLUX fp16 NaN)")
+    parser.add_argument("--vc-resolution", type=int, default=384, help="VisualCloze/Kontext grid cell resolution (384 or 512)")
+    parser.add_argument("--vc-quant", choices=["auto", "nf4", "int8", "none"], default="auto", help="Quantization for FLUX/VisualCloze (nf4 fits T4 & L4)")
+    parser.add_argument("--vc-dtype", choices=["auto", "bf16", "fp16"], default="auto", help="Compute dtype for FLUX/VisualCloze (default bf16 avoids fp16 NaN)")
     parser.add_argument("--vc-modes", nargs="+", choices=["3col", "2col"], default=["3col", "2col"], help="VisualCloze grid layouts to generate and rerank")
     parser.add_argument("--vc-guidance", type=float, default=30.0, help="VisualCloze guidance scale (FLUX-Fill default: 30.0)")
+    parser.add_argument("--fk-model", default=DEFAULT_FLUX_KONTEXT_MODEL, help="FLUX.1-Kontext HF model id")
+    parser.add_argument("--fk-modes", nargs="+", choices=["instruct", "grid"], default=["instruct", "grid"], help="FLUX.1-Kontext modes to generate and rerank")
+    parser.add_argument("--fk-guidance", type=float, default=2.5, help="FLUX.1-Kontext guidance scale (default: 2.5)")
     parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=28)
@@ -1948,13 +2352,17 @@ def main(argv: Optional[Sequence[str]] = None):
         )
         return
 
-    if args.stage in ("all", "prompts") and args.backend != "visualcloze":
+    run_prompts_needed = (args.backend not in ("visualcloze", "flux_kontext")) or (
+        args.backend == "flux_kontext" and ("instruct" in args.fk_modes)
+    )
+    if args.stage in ("all", "prompts") and run_prompts_needed:
         run_prompt_pass(
             data_dir=data_dir,
             split=args.split,
             loc_dir=args.loc_dir,
             prompts_path=prompts_path,
             vlm_model=args.vlm_model,
+            source_only=bool(args.vlm_source_only or args.backend == "flux_kontext"),
             limit=args.limit,
             only_ids=args.only_ids,
             device=args.device,
@@ -1976,6 +2384,9 @@ def main(argv: Optional[Sequence[str]] = None):
             vc_dtype=args.vc_dtype,
             vc_modes=args.vc_modes,
             vc_guidance=args.vc_guidance,
+            fk_model=args.fk_model,
+            fk_modes=args.fk_modes,
+            fk_guidance=args.fk_guidance,
             ip_scale=args.ip_scale,
             edit_size=args.edit_size,
             num_steps=args.num_steps,
