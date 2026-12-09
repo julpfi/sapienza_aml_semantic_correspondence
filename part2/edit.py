@@ -2688,11 +2688,11 @@ def run_edit_pass(
                     px_rem = is_pixel_removal_candidate(ex["S"], ex["Sp"], ex["MS"])
                     is_rem = (str(edit_type).lower() == "removal") or px_rem
                     if is_rem:
-                        ff_modes = ["removal", "redux_soft" if ex_id in editor._hyb_soft_cache else "redux_vis"]
+                        ff_modes = ["removal", "redux_vis"]
                     elif ex_id in editor._hyb_cache:
                         # 3 complementary diffusion conditionings from one single FLUX.1-Fill-dev model:
-                        #   redux_hyb (1.0 visual + 1.0 text), redux_soft (0.45 visual + 1.0 text), text (pure text)
-                        ff_modes = ["redux_hyb", "redux_soft", "text"]
+                        #   redux_vis (pure SigLIP visual), redux_hyb (1.0 visual + 1.0 text), text (pure text)
+                        ff_modes = ["redux_vis", "redux_hyb", "text"]
                     else:
                         ff_modes = ["redux_vis", "redux_vis"]
 
