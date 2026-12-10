@@ -2428,6 +2428,7 @@ class _QwenImageEditEditor:
 
         try:
             from diffusers import (
+                AutoencoderKLQwenImage,
                 FlowMatchEulerDiscreteScheduler,
                 QwenImageEditPlusPipeline,
                 QwenImageTransformer2DModel,
@@ -2538,10 +2539,23 @@ class _QwenImageEditEditor:
                 device_map={"": dev_idx},
                 low_cpu_mem_usage=True,
             )
+            vae = AutoencoderKLQwenImage.from_pretrained(
+                model_id,
+                subfolder="vae",
+                torch_dtype=self.dtype,
+                device_map={"": dev_idx},
+                low_cpu_mem_usage=True,
+            )
         else:
             transformer = QwenImageTransformer2DModel.from_pretrained(
                 model_id,
                 subfolder="transformer",
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+            vae = AutoencoderKLQwenImage.from_pretrained(
+                model_id,
+                subfolder="vae",
                 torch_dtype=self.dtype,
                 low_cpu_mem_usage=True,
             )
@@ -2572,12 +2586,12 @@ class _QwenImageEditEditor:
             tokenizer=None,
             processor=None,
             transformer=transformer,
+            vae=vae,
             torch_dtype=self.dtype,
             low_cpu_mem_usage=True,
             **extra_kwargs,
         )
         if getattr(self.pipe, "vae", None) is not None:
-            self.pipe.vae.to(device=self._target_dev, dtype=self.dtype)
             try:
                 self.pipe.vae.enable_slicing()
                 self.pipe.vae.enable_tiling()
