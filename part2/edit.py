@@ -2597,6 +2597,8 @@ def run_edit_pass(
         delta_s = evaluator.source_delta(ex["S"], ex["Sp"], ex["MS"], cache_key=ex_id)
         ds_norm = float(np.linalg.norm(delta_s))
 
+        cand_report: Dict[str, Dict[str, float]] = {}  # train only: ground-truth score of every candidate
+
         # Resume support: reuse already-generated image if present on disk
         existing_img_path = out_root / ex_id / "image.png"
         if resume and existing_img_path.is_file():
@@ -2772,6 +2774,16 @@ def run_edit_pass(
                 )
                 best_i = int(np.argmax(cand_scores))
                 best_pred_e = float(cand_scores[best_i])
+                if "MT" in ex:
+                    # Ground truth per candidate (train only): which settings really help, and how often the
+                    # CLIP-delta ranking (no access to MT) picks the best one. Used to tune backend settings.
+                    for c_name, c_img, c_pred in zip(cand_names, cand_imgs, cand_scores):
+                        gt_c = evaluator.score_example(ex, pred_xy, c_img, pred_mask=mt_pred)
+                        cand_report[c_name] = {
+                            "pred_E": round(float(c_pred), 4),
+                            "E": round(float(gt_c["E"]), 4),
+                            "score": round(float(gt_c["score"]), 4),
+                        }
                 if best_pred_e >= min_clip_score:
                     chosen_name = cand_names[best_i]
                     best_img = cand_imgs[best_i]
@@ -2794,6 +2806,8 @@ def run_edit_pass(
             "ds_norm": round(ds_norm, 4),
             "in_diff": round(float(stats["in_diff"]), 2),
         }
+        if cand_report:
+            row["candidates"] = cand_report
         if "MT" in ex:
             gt_res = evaluator.score_example(ex, pred_xy, best_img, pred_mask=mt_pred)
             row.update(
