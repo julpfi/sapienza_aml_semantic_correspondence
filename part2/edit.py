@@ -60,9 +60,9 @@ DEFAULT_VISUALCLOZE_MODEL = "VisualCloze/VisualClozePipeline-384"
 DEFAULT_FLUX_KONTEXT_MODEL = "black-forest-labs/FLUX.1-Kontext-dev"
 DEFAULT_FLUX_FILL_MODEL = "black-forest-labs/FLUX.1-Fill-dev"
 DEFAULT_FLUX_REDUX_MODEL = "black-forest-labs/FLUX.1-Redux-dev"
-DEFAULT_EDIT_TRANSFER_BASE = "black-forest-labs/FLUX.1-dev"
-DEFAULT_EDIT_TRANSFER_LORA = "CUC-MIPG/EditTransfer"
-DEFAULT_EDIT_TRANSFER_WEIGHT = "edit_transfer.safetensors"
+DEFAULT_QWEN_EDIT_MODEL = "ovedrive/Qwen-Image-Edit-2509-4bit"
+DEFAULT_QWEN_LIGHTNING_REPO = "lightx2v/Qwen-Image-Lightning"
+DEFAULT_QWEN_LIGHTNING_WEIGHT = "Qwen-Image-Edit-2509/Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors"
 
 BENCH8_HALF1_IDS = (
     "example_002",
@@ -2305,50 +2305,59 @@ class _FluxFillReduxEditor:
         return gen_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
 
-class _EditTransferEditor:
-    """Dedicated Visual In-Context Edit Transfer via CUC-MIPG/EditTransfer LoRA on FLUX.1-dev.
+class _QwenImageEditEditor:
+    """Unified Multi-Image Diffusion Editor via Qwen-Image-Edit-2509 (4-bit NF4).
 
-    Implements the exact 2x2 four-panel visual relation editing mechanism from Chen et al.
-    (arXiv:2503.13327, CUC-MIPG/Edit-Transfer):
-      - Layout: [TOP-LEFT = S, TOP-RIGHT = S', BOTTOM-LEFT = T, BOTTOM-RIGHT = T' (generated)].
-      - Per-quadrant VAE encode & bottom-right-only VAE decode (zero cross-panel seam bleeding).
-      - Clean unnoised context conditioning: at every Euler step, the 3 unmasked quadrants
-        stay at exact clean latents `image_latents` (no `scale_noise`), while only the
-        bottom-right quadrant is denoised from per-channel unit-std Gaussian noise.
-      - Pre-encodes all unique 4-panel prompts and unloads T5-XXL + CLIP-L completely
-        before loading NF4 FLUX.1-dev + EditTransfer LoRA (~5.90 GB VRAM; fits T4 & L4).
-      - Supports both 100% zero-VLM universal prompts and Slide-13-compliant (S, S')-only
-        descriptions inserted into the exact trained 4-panel prompt template.
+    Solves both structural blindnesses of masked inpainting (FLUX.1-Fill + Redux):
+      1. Sees T[MT_pred] unmasked via the VAE latent pathway -> preserves exact 3D shape,
+         pose, and shading of the target object (minimizes orthogonal geometry error).
+      2. Sees [Picture 1 = S, Picture 2 = S', Picture 3 = T] jointly in its multimodal
+         encoder -> infers the *relative* visual edit (S -> S') without leaking S's domain
+         or background onto T.
+
+    Memory & Kaggle 2x T4 reproducibility design:
+      - Step 1: Loads ONLY the pre-quantized 4-bit Qwen2.5-VL encoder (~5.5 GB VRAM),
+        pre-encodes all (images, prompt) pairs into CPU RAM, and completely unloads it.
+      - Step 2: Loads ONLY the pre-quantized 4-bit Qwen-Image transformer + VAE (~12 GB VRAM)
+        plus optional 8-step LightX2V Lightning LoRA (true_cfg_scale=1.0, 8 NFEs total),
+        and sets VAE_IMAGE_SIZE = edit_size^2 (default 512x512 = 2x native 256px res,
+        4x lower activation VRAM and 6x faster than 1024x1024).
+      - Fits both 15 GB Kaggle T4 (sharded 2x T4 well within 12 h) and 22 GB Colab L4.
     """
 
-    UNIVERSAL_PROMPT = (
-        "This is a four-panel image grid: "
-        "[TOP-LEFT]: The original source image. "
-        "[TOP-RIGHT]: An edited version of the [TOP-LEFT] image. "
-        "[BOTTOM-LEFT]: A second original source image. "
-        "[BOTTOM-RIGHT]: An edited version of the [BOTTOM-LEFT] image, "
-        "applying the same visual transformation as used in [TOP-RIGHT]."
+    PURE_VISUAL_3IMG_PROMPT = (
+        "Picture 1 is the original source image and Picture 2 is the edited version of Picture 1 "
+        "demonstrating a specific visual edit. Apply the exact same visual edit from Picture 1 to "
+        "Picture 2 onto the corresponding part of Picture 3, matching the color, texture, pattern, "
+        "or removal shown in Picture 2 while preserving Picture 3's original object geometry, "
+        "lighting, photographic style, and background."
     )
 
     @classmethod
-    def build_prompt(cls, source_change: str = "") -> str:
+    def build_3img_prompt(cls, source_change: str = "") -> str:
         desc = str(source_change or "").strip().rstrip(".")
         if not desc:
-            return cls.UNIVERSAL_PROMPT
+            return cls.PURE_VISUAL_3IMG_PROMPT
         return (
-            "This is a four-panel image grid: "
-            "[TOP-LEFT]: The original source image. "
-            f"[TOP-RIGHT]: An edited version of the [TOP-LEFT] image, transformed so that {desc}. "
-            "[BOTTOM-LEFT]: A second original source image. "
-            "[BOTTOM-RIGHT]: An edited version of the [BOTTOM-LEFT] image, "
-            "applying the same transformation as used in [TOP-RIGHT]."
+            "Picture 1 is the original source image and Picture 2 is the edited version of Picture 1, "
+            f"where {desc}. Apply this exact same visual edit ({desc}) from Picture 1 to Picture 2 "
+            "onto the corresponding part of Picture 3, matching the visual appearance in Picture 2 "
+            "while preserving Picture 3's original geometry, lighting, style, and background."
         )
 
     @staticmethod
-    def _zoom_crop_box(
+    def build_1img_prompt(source_change: str) -> str:
+        desc = str(source_change or "").strip().rstrip(".")
+        return (
+            f"Edit Picture 1: {desc}. Keep the rest of Picture 1, including its lighting, "
+            "photographic style, perspective, and background, completely unchanged."
+        )
+
+    @staticmethod
+    def zoom_crop_box(
         mask_bool: np.ndarray,
-        pad_frac: float = 0.85,
-        min_side: int = 56,
+        pad_frac: float = 0.75,
+        min_side: int = 64,
         max_area_frac: float = 0.22,
     ) -> Optional[Tuple[int, int, int, int]]:
         m = np.asarray(mask_bool, dtype=bool)
@@ -2367,330 +2376,17 @@ class _EditTransferEditor:
         top = max(0, min(IMAGE_SIZE - side, cy - side // 2))
         return (left, top, left + side, top + side)
 
-    def __init__(
-        self,
-        prompts_by_id: Dict[str, str],
-        base_model: str = DEFAULT_EDIT_TRANSFER_BASE,
-        lora_model: str = DEFAULT_EDIT_TRANSFER_LORA,
-        lora_weight: str = DEFAULT_EDIT_TRANSFER_WEIGHT,
-        grid_size: int = 0,
-        device: str = "cuda",
-        quant: str = "auto",
-        dtype_mode: str = "auto",
-    ):
-        import torch
-
-        try:
-            from diffusers import BitsAndBytesConfig as DiffusersBnbConfig
-            from diffusers import FluxPipeline, FluxTransformer2DModel
-            from transformers import BitsAndBytesConfig as TransformersBnbConfig
-            from transformers import T5EncoderModel
-        except ImportError as exc:
-            raise ImportError(
-                "EditTransfer requires diffusers>=0.34, transformers, peft, accelerate, and bitsandbytes. "
-                "Install with: pip install -U diffusers transformers peft accelerate bitsandbytes"
-            ) from exc
-
-        self.base_model = base_model
-        self.lora_model = lora_model
-        self.lora_weight = lora_weight
-        self.device = device
-
-        is_cuda = device.startswith("cuda") and torch.cuda.is_available()
-        dev_idx = 0
-        cc_major = 0
-        vram_gb = 0.0
-        if is_cuda:
-            dev_idx = torch.device(device).index or 0
-            cc_major = torch.cuda.get_device_capability(dev_idx)[0]
-            vram_gb = torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0 ** 3)
-
-        if int(grid_size) > 0:
-            self.grid_size = int(grid_size)
-        else:
-            # 768 (384/panel) is already 1.5x native 256px and 2x faster; pass --et-size 1024 for native training res.
-            self.grid_size = 768 if (not is_cuda or vram_gb < 20.0) else 1024
-        self.grid_size = max(512, (self.grid_size // 32) * 32)
-        self.panel_size = self.grid_size // 2
-
-        if dtype_mode == "fp16":
-            self.dtype = torch.float16
-        elif dtype_mode == "bf16":
-            self.dtype = torch.bfloat16
-        else:
-            self.dtype = torch.bfloat16 if is_cuda else torch.float32
-
-        if quant == "auto":
-            active_quant = "none" if (not is_cuda or vram_gb >= 36.0) else "nf4"
-        else:
-            active_quant = quant
-        self.quant = active_quant
-        self._target_dev = torch.device(f"cuda:{dev_idx}") if is_cuda else torch.device("cpu")
-
-        # --- Step 1: Pre-encode all unique 4-panel prompts, then unload T5-XXL + CLIP-L completely ---
-        unique_prompts: List[str] = [self.UNIVERSAL_PROMPT]
-        for p in prompts_by_id.values():
-            ps = str(p).strip()
-            if ps and ps not in unique_prompts:
-                unique_prompts.append(ps)
-
-        print(
-            f"[edit/edit_transfer] Step 1/2: Pre-encoding {len(unique_prompts)} 4-panel prompts "
-            f"(grid={self.grid_size}, panel={self.panel_size}, quant={active_quant})...",
-            flush=True,
-        )
-        if is_cuda and active_quant in ("nf4", "int8"):
-            t5_q = TransformersBnbConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_compute_dtype=self.dtype,
-            )
-            t5_enc = T5EncoderModel.from_pretrained(
-                base_model,
-                subfolder="text_encoder_2",
-                quantization_config=t5_q,
-                torch_dtype=self.dtype,
-                device_map={"": dev_idx},
-                low_cpu_mem_usage=True,
-            )
-            te_pipe = FluxPipeline.from_pretrained(
-                base_model,
-                text_encoder_2=t5_enc,
-                transformer=None,
-                vae=None,
-                torch_dtype=self.dtype,
-                low_cpu_mem_usage=True,
-            )
-            if getattr(te_pipe, "text_encoder", None) is not None:
-                te_pipe.text_encoder.to(device=self._target_dev, dtype=self.dtype)
-        else:
-            te_pipe = FluxPipeline.from_pretrained(
-                base_model,
-                transformer=None,
-                vae=None,
-                torch_dtype=self.dtype,
-                low_cpu_mem_usage=True,
-            ).to(self._target_dev)
-
-        raw_cache: Dict[str, Tuple[object, object]] = {}
-        with torch.inference_mode():
-            for p in unique_prompts:
-                pe, pool, _ = te_pipe.encode_prompt(
-                    prompt=p,
-                    prompt_2=p,
-                    device=self._target_dev,
-                    max_sequence_length=512,
-                )
-                raw_cache[p] = (pe.detach().cpu(), pool.detach().cpu())
-
-        self._universal_embeds = raw_cache[self.UNIVERSAL_PROMPT]
-        self._prompt_cache: Dict[str, Tuple[object, object]] = {}
-        for ex_id, p in prompts_by_id.items():
-            ps = str(p).strip()
-            self._prompt_cache[ex_id] = raw_cache.get(ps, self._universal_embeds)
-
-        del te_pipe
-        if "t5_enc" in locals():
-            del t5_enc
-        gc.collect()
-        if is_cuda:
-            torch.cuda.empty_cache()
-
-        # --- Step 2: Load quantized FLUX.1-dev transformer + VAE + EditTransfer LoRA (~5.9 GB VRAM) ---
-        print(
-            f"[edit/edit_transfer] Step 2/2: Loading {base_model} + {lora_model}/{lora_weight} "
-            f"(quant={active_quant}, dtype={self.dtype})...",
-            flush=True,
-        )
-        if is_cuda and active_quant in ("nf4", "int8"):
-            if active_quant == "nf4":
-                q_cfg = DiffusersBnbConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_compute_dtype=self.dtype,
-                )
-            else:
-                q_cfg = DiffusersBnbConfig(load_in_8bit=True)
-            transformer = FluxTransformer2DModel.from_pretrained(
-                base_model,
-                subfolder="transformer",
-                quantization_config=q_cfg,
-                torch_dtype=self.dtype,
-                device_map={"": dev_idx},
-                low_cpu_mem_usage=True,
-            )
-            self.pipe = FluxPipeline.from_pretrained(
-                base_model,
-                text_encoder=None,
-                text_encoder_2=None,
-                tokenizer=None,
-                tokenizer_2=None,
-                transformer=transformer,
-                torch_dtype=self.dtype,
-                low_cpu_mem_usage=True,
-            )
-            for comp in self.pipe.components.values():
-                if isinstance(comp, torch.nn.Module):
-                    if getattr(comp, "is_loaded_in_4bit", False) or getattr(comp, "is_loaded_in_8bit", False):
-                        continue
-                    comp.to(device=self._target_dev, dtype=self.dtype)
-        else:
-            self.pipe = FluxPipeline.from_pretrained(
-                base_model,
-                text_encoder=None,
-                text_encoder_2=None,
-                tokenizer=None,
-                tokenizer_2=None,
-                torch_dtype=self.dtype,
-                low_cpu_mem_usage=True,
-            ).to(self._target_dev)
-
-        # Attach EditTransfer LoRA (kept unfused so 4-bit NF4 linear layers stay exact)
-        self.pipe.load_lora_weights(lora_model, weight_name=lora_weight)
-
-        if getattr(self.pipe, "vae", None) is not None:
-            try:
-                self.pipe.vae.enable_slicing()
-                self.pipe.vae.enable_tiling()
-            except Exception:
-                pass
-
-        if is_cuda:
-            alloc_gb = torch.cuda.memory_allocated(self._target_dev) / (1024.0 ** 3)
-            print(f"[edit/edit_transfer] Ready (text encoders unloaded)! GPU allocated: {alloc_gb:.2f} GB", flush=True)
-        else:
-            print("[edit/edit_transfer] Ready (CPU)!", flush=True)
-
-    def _encode_panel(self, pil_img: Image.Image) -> "torch.Tensor":
-        import torch
-
-        panel = pil_img.convert("RGB").resize((self.panel_size, self.panel_size), Image.Resampling.BICUBIC)
-        arr = np.asarray(panel, dtype=np.float32) / 127.5 - 1.0
-        ten = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device=self._target_dev, dtype=self.pipe.vae.dtype)
-        return self.pipe.vae.encode(ten).latent_dist.mode()
-
-    def _denoise_2x2(
-        self,
-        S_panel: Image.Image,
-        Sp_panel: Image.Image,
-        T_panel: Image.Image,
-        pe: "torch.Tensor",
-        pool: "torch.Tensor",
-        num_steps: int = 28,
-        guidance_scale: float = 1.0,
-        seed: int = 42,
-    ) -> Optional[Image.Image]:
-        import torch
-
-        vae = self.pipe.vae
-        transformer = self.pipe.transformer
-        scheduler = self.pipe.scheduler
-        dev = self._target_dev
-        dtype = self.dtype
-
-        with torch.inference_mode():
-            # Per-quadrant VAE encode (matches CUC-MIPG/Edit-Transfer _encode_vae_image2)
-            z_tl = self._encode_panel(S_panel)
-            z_tr = self._encode_panel(Sp_panel)
-            z_bl = self._encode_panel(T_panel)
-            z_br = z_bl.clone()
-
-            top = torch.cat([z_tl, z_tr], dim=-1)
-            bot = torch.cat([z_bl, z_br], dim=-1)
-            img_lat = torch.cat([top, bot], dim=-2)
-            shift_f = float(getattr(vae.config, "shift_factor", 0.0) or 0.0)
-            scale_f = float(getattr(vae.config, "scaling_factor", 1.0) or 1.0)
-            img_lat = ((img_lat - shift_f) * scale_f).to(device=dev, dtype=dtype)
-
-            _, c_lat, lat_h, lat_w = img_lat.shape
-            h_half, w_half = lat_h // 2, lat_w // 2
-
-            mask_4d = torch.zeros((1, c_lat, lat_h, lat_w), device=dev, dtype=dtype)
-            mask_4d[:, :, h_half:, w_half:] = 1.0
-
-            gen = torch.Generator(device="cpu").manual_seed(int(seed))
-            noise = torch.randn((1, c_lat, lat_h, lat_w), generator=gen, dtype=torch.float32).to(device=dev, dtype=dtype)
-            # Exact per-channel unit-std normalization from CUC-MIPG/Edit-Transfer
-            noise = noise / (noise.std(dim=(2, 3), keepdim=True) + 1e-6)
-
-            img_packed = self.pipe._pack_latents(img_lat, 1, c_lat, lat_h, lat_w)
-            noise_packed = self.pipe._pack_latents(noise, 1, c_lat, lat_h, lat_w)
-            mask_packed = self.pipe._pack_latents(mask_4d, 1, c_lat, lat_h, lat_w)
-
-            latents = noise_packed * mask_packed + img_packed * (1.0 - mask_packed)
-
-            # Build RoPE 2D image/text IDs directly (immune to diffusers signature drift across versions)
-            h_tok, w_tok = lat_h // 2, lat_w // 2
-            img_ids = torch.zeros((h_tok, w_tok, 3), device=dev, dtype=dtype)
-            img_ids[..., 1] = torch.arange(h_tok, device=dev, dtype=dtype)[:, None]
-            img_ids[..., 2] = torch.arange(w_tok, device=dev, dtype=dtype)[None, :]
-            img_ids = img_ids.reshape(h_tok * w_tok, 3)
-            txt_ids = torch.zeros((pe.shape[1], 3), device=dev, dtype=dtype)
-
-            # FLUX FlowMatch shift schedule
-            image_seq_len = int(latents.shape[1])
-            base_seq_len = int(getattr(scheduler.config, "base_image_seq_len", 256))
-            max_seq_len = int(getattr(scheduler.config, "max_image_seq_len", 4096))
-            base_shift = float(getattr(scheduler.config, "base_shift", 0.5))
-            max_shift = float(getattr(scheduler.config, "max_shift", 1.15))
-            m_slope = (max_shift - base_shift) / max(1, max_seq_len - base_seq_len)
-            b_int = base_shift - m_slope * base_seq_len
-            mu = float(image_seq_len) * m_slope + b_int
-            sigmas = np.linspace(1.0, 1.0 / max(1, int(num_steps)), max(1, int(num_steps)))
-            if getattr(scheduler.config, "use_dynamic_shifting", True):
-                scheduler.set_timesteps(sigmas=sigmas, device=dev, mu=mu)
-            else:
-                scheduler.set_timesteps(sigmas=sigmas, device=dev)
-            timesteps = scheduler.timesteps
-
-            if getattr(transformer.config, "guidance_embeds", False):
-                guidance = torch.full((1,), float(guidance_scale), device=dev, dtype=torch.float32)
-            else:
-                guidance = None
-
-            for t in timesteps:
-                timestep = t.expand(latents.shape[0]).to(latents.dtype)
-                noise_pred = transformer(
-                    hidden_states=latents,
-                    timestep=timestep / 1000.0,
-                    guidance=guidance,
-                    pooled_projections=pool,
-                    encoder_hidden_states=pe,
-                    txt_ids=txt_ids,
-                    img_ids=img_ids,
-                    return_dict=False,
-                )[0]
-                latents = scheduler.step(noise_pred, t, latents, return_dict=False)[0]
-                # Keep TL (S), TR (S'), BL (T) at EXACT clean latents (zero scale_noise, matching training!)
-                latents = (1.0 - mask_packed) * img_packed + mask_packed * latents
-
-            unpacked = self.pipe._unpack_latents(latents, self.grid_size, self.grid_size, self.pipe.vae_scale_factor)
-            br_lat = unpacked[:, :, h_half:, w_half:]
-            br_lat = (br_lat / scale_f) + shift_f
-            dec = vae.decode(br_lat.to(dtype=vae.dtype), return_dict=False)[0]
-
-        arr = ((dec[0].float().clamp(-1.0, 1.0) + 1.0) * 127.5).permute(1, 2, 0).round().byte().cpu().numpy()
-        if not np.isfinite(arr).all() or float(arr.std()) < 2.0:
-            print(f"[edit/edit_transfer] WARNING: invalid/constant output (g={guidance_scale}, seed={seed}); skipping.", flush=True)
-            return None
-        return Image.fromarray(arr, mode="RGB")
-
-    def edit(
-        self,
-        ex_id: str,
+    @classmethod
+    def prepare_mode_inputs(
+        cls,
         S: Image.Image,
         Sp: Image.Image,
         MS: np.ndarray,
         T: Image.Image,
         MT_pred: np.ndarray,
-        use_crop: bool = True,
-        use_universal_prompt: bool = False,
-        num_steps: int = 28,
-        guidance_scale: float = 1.0,
-        seed: int = 42,
-    ) -> Optional[Image.Image]:
+        mode: str,
+        source_desc: str = "",
+    ) -> Tuple[List[Image.Image], str, Optional[Tuple[int, int, int, int]]]:
         S_rgb = S.convert("RGB")
         Sp_rgb = Sp.convert("RGB")
         T_rgb = T.convert("RGB")
@@ -2700,44 +2396,267 @@ class _EditTransferEditor:
             ms_clean = np.asarray(MS, dtype=bool)
         mt_bool = np.asarray(MT_pred, dtype=bool)
 
-        crop_t = None
-        if use_crop:
-            crop_s = self._zoom_crop_box(ms_clean, pad_frac=0.85, min_side=56, max_area_frac=0.22)
-            crop_t = self._zoom_crop_box(mt_bool, pad_frac=0.85, min_side=56, max_area_frac=0.22)
-            if crop_s is not None and crop_t is not None:
-                S_in = S_rgb.crop(crop_s)
-                Sp_in = Sp_rgb.crop(crop_s)
-                T_in = T_rgb.crop(crop_t)
+        use_crop = mode in ("3img_crop", "3img_vis", "1img_crop")
+        crop_s = cls.zoom_crop_box(ms_clean) if use_crop else None
+        crop_t = cls.zoom_crop_box(mt_bool) if use_crop else None
+
+        if mode in ("1img_crop", "1img_full") and str(source_desc or "").strip():
+            if mode == "1img_crop" and crop_t is not None:
+                return [T_rgb.crop(crop_t)], cls.build_1img_prompt(source_desc), crop_t
+            return [T_rgb], cls.build_1img_prompt(source_desc), None
+
+        # Multi-image [Picture 1 = S, Picture 2 = S', Picture 3 = T]
+        desc_to_use = "" if mode == "3img_vis" else source_desc
+        prompt = cls.build_3img_prompt(desc_to_use)
+        if use_crop and crop_s is not None and crop_t is not None:
+            return [S_rgb.crop(crop_s), Sp_rgb.crop(crop_s), T_rgb.crop(crop_t)], prompt, crop_t
+        return [S_rgb, Sp_rgb, T_rgb], prompt, None
+
+    def __init__(
+        self,
+        encode_jobs: Sequence[Tuple[str, str, List[Image.Image], str]],
+        model_id: str = DEFAULT_QWEN_EDIT_MODEL,
+        edit_size: int = 512,
+        use_lightning: bool = True,
+        lightning_repo: str = DEFAULT_QWEN_LIGHTNING_REPO,
+        lightning_weight: str = DEFAULT_QWEN_LIGHTNING_WEIGHT,
+        true_cfg_scale: float = 4.0,
+        device: str = "cuda",
+    ):
+        import math
+        import torch
+
+        try:
+            from diffusers import (
+                FlowMatchEulerDiscreteScheduler,
+                QwenImageEditPlusPipeline,
+                QwenImageTransformer2DModel,
+            )
+            from diffusers.pipelines.qwenimage import pipeline_qwenimage_edit_plus as qmod
+            from transformers import Qwen2_5_VLForConditionalGeneration
+        except ImportError as exc:
+            raise ImportError(
+                "Qwen-Image-Edit-2509 requires latest diffusers (with QwenImageEditPlusPipeline), "
+                "transformers, peft, accelerate, and bitsandbytes. Install with: "
+                "pip install -U git+https://github.com/huggingface/diffusers.git transformers peft accelerate bitsandbytes"
+            ) from exc
+
+        self.model_id = model_id
+        self.device = device
+        self.use_lightning = bool(use_lightning)
+        self.true_cfg_scale = 1.0 if self.use_lightning else float(true_cfg_scale)
+        self.edit_size = max(256, (int(edit_size) // 32) * 32)
+        self._qmod = qmod
+
+        is_cuda = device.startswith("cuda") and torch.cuda.is_available()
+        dev_idx = 0
+        if is_cuda:
+            dev_idx = torch.device(device).index or 0
+            torch.cuda.set_device(dev_idx)
+        self.dtype = torch.bfloat16 if is_cuda else torch.float32
+        self._target_dev = torch.device(f"cuda:{dev_idx}") if is_cuda else torch.device("cpu")
+
+        # --- Step 1: Pre-encode all (images, prompt) pairs with 4-bit Qwen2.5-VL (~5.5 GB), then unload ---
+        self._embed_cache: Dict[Tuple[str, str], Tuple[object, object]] = {}
+        self._neg_cache: Dict[Tuple[str, str], Tuple[object, object]] = {}
+
+        if encode_jobs:
+            print(
+                f"[edit/qwen_image_edit] Step 1/2: Pre-encoding {len(encode_jobs)} multimodal jobs "
+                f"with 4-bit Qwen2.5-VL from {model_id}...",
+                flush=True,
+            )
+            if is_cuda:
+                te = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    model_id,
+                    subfolder="text_encoder",
+                    torch_dtype=self.dtype,
+                    device_map={"": dev_idx},
+                    low_cpu_mem_usage=True,
+                )
             else:
-                crop_t = None
-                S_in, Sp_in, T_in = S_rgb, Sp_rgb, T_rgb
-        else:
-            S_in, Sp_in, T_in = S_rgb, Sp_rgb, T_rgb
+                te = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    model_id,
+                    subfolder="text_encoder",
+                    torch_dtype=self.dtype,
+                    low_cpu_mem_usage=True,
+                )
+            te_pipe = QwenImageEditPlusPipeline.from_pretrained(
+                model_id,
+                text_encoder=te,
+                transformer=None,
+                vae=None,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
 
-        pe_cpu, pool_cpu = self._universal_embeds if use_universal_prompt else self._prompt_cache.get(ex_id, self._universal_embeds)
-        pe = pe_cpu.to(device=self._target_dev, dtype=self.dtype)
-        pool = pool_cpu.to(device=self._target_dev, dtype=self.dtype)
+            cond_area = int(getattr(qmod, "CONDITION_IMAGE_SIZE", 384 * 384))
+            with torch.inference_mode():
+                for ex_id, mode, pil_imgs, prompt_str in encode_jobs:
+                    cond_imgs = []
+                    for im in pil_imgs:
+                        iw, ih = im.size
+                        cw, ch = qmod.calculate_dimensions(cond_area, iw / max(1, ih))
+                        cond_imgs.append(te_pipe.image_processor.resize(im, ch, cw))
+                    pe, pm = te_pipe.encode_prompt(
+                        image=cond_imgs,
+                        prompt=prompt_str,
+                        device=self._target_dev,
+                        max_sequence_length=512,
+                    )
+                    if pm is None:
+                        pm = torch.ones(pe.shape[:2], dtype=torch.long)
+                    self._embed_cache[(ex_id, mode)] = (pe.detach().cpu(), pm.detach().cpu())
 
-        gen_panel = self._denoise_2x2(
-            S_panel=S_in,
-            Sp_panel=Sp_in,
-            T_panel=T_in,
-            pe=pe,
-            pool=pool,
-            num_steps=num_steps,
-            guidance_scale=guidance_scale,
-            seed=seed,
+                    if self.true_cfg_scale > 1.0:
+                        npe, npm = te_pipe.encode_prompt(
+                            image=cond_imgs,
+                            prompt=" ",
+                            device=self._target_dev,
+                            max_sequence_length=512,
+                        )
+                        if npm is None:
+                            npm = torch.ones(npe.shape[:2], dtype=torch.long)
+                        self._neg_cache[(ex_id, mode)] = (npe.detach().cpu(), npm.detach().cpu())
+
+            del te_pipe, te
+            gc.collect()
+            if is_cuda:
+                torch.cuda.empty_cache()
+
+        # --- Step 2: Load ONLY 4-bit Qwen-Image transformer + VAE (~12 GB VRAM; fits 15 GB T4 & 22 GB L4) ---
+        print(
+            f"[edit/qwen_image_edit] Step 2/2: Loading 4-bit transformer + VAE "
+            f"(size={self.edit_size}, lightning={self.use_lightning}, cfg={self.true_cfg_scale})...",
+            flush=True,
         )
-        if gen_panel is None:
+        if is_cuda:
+            transformer = QwenImageTransformer2DModel.from_pretrained(
+                model_id,
+                subfolder="transformer",
+                torch_dtype=self.dtype,
+                device_map={"": dev_idx},
+                low_cpu_mem_usage=True,
+            )
+        else:
+            transformer = QwenImageTransformer2DModel.from_pretrained(
+                model_id,
+                subfolder="transformer",
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+            )
+
+        extra_kwargs: Dict[str, object] = {}
+        if self.use_lightning:
+            sched_cfg = {
+                "base_image_seq_len": 256,
+                "base_shift": math.log(3.0),
+                "invert_sigmas": False,
+                "max_image_seq_len": 8192,
+                "max_shift": math.log(3.0),
+                "num_train_timesteps": 1000,
+                "shift": 1.0,
+                "shift_terminal": None,
+                "stochastic_sampling": False,
+                "time_shift_type": "exponential",
+                "use_beta_sigmas": False,
+                "use_dynamic_shifting": True,
+                "use_exponential_sigmas": False,
+                "use_karras_sigmas": False,
+            }
+            extra_kwargs["scheduler"] = FlowMatchEulerDiscreteScheduler.from_config(sched_cfg)
+
+        self.pipe = QwenImageEditPlusPipeline.from_pretrained(
+            model_id,
+            text_encoder=None,
+            tokenizer=None,
+            processor=None,
+            transformer=transformer,
+            torch_dtype=self.dtype,
+            low_cpu_mem_usage=True,
+            **extra_kwargs,
+        )
+        if getattr(self.pipe, "vae", None) is not None:
+            self.pipe.vae.to(device=self._target_dev, dtype=self.dtype)
+            try:
+                self.pipe.vae.enable_slicing()
+                self.pipe.vae.enable_tiling()
+            except Exception:
+                pass
+
+        if self.use_lightning:
+            print(
+                f"[edit/qwen_image_edit] Attaching Lightning 8-step LoRA: {lightning_repo}/{lightning_weight}...",
+                flush=True,
+            )
+            self.pipe.load_lora_weights(lightning_repo, weight_name=lightning_weight)
+
+        self.pipe.set_progress_bar_config(disable=True)
+        # Keep VAE reference conditioning resolution matched to edit_size (512^2 = 4x less VRAM & 6x faster!)
+        qmod.VAE_IMAGE_SIZE = self.edit_size * self.edit_size
+
+        if is_cuda:
+            alloc_gb = torch.cuda.memory_allocated(self._target_dev) / (1024.0 ** 3)
+            print(
+                f"[edit/qwen_image_edit] Ready (text_encoder unloaded)! GPU allocated: {alloc_gb:.2f} GB",
+                flush=True,
+            )
+        else:
+            print("[edit/qwen_image_edit] Ready (CPU)!", flush=True)
+
+    def edit(
+        self,
+        ex_id: str,
+        mode: str,
+        pil_imgs: List[Image.Image],
+        T: Image.Image,
+        crop_t: Optional[Tuple[int, int, int, int]],
+        num_steps: int = 8,
+        seed: int = 42,
+    ) -> Optional[Image.Image]:
+        import torch
+
+        key = (ex_id, mode)
+        if key not in self._embed_cache:
+            return None
+        pe_cpu, pm_cpu = self._embed_cache[key]
+        pe = pe_cpu.to(device=self._target_dev, dtype=self.dtype)
+        pm = pm_cpu.to(device=self._target_dev)
+
+        call_kwargs: Dict[str, object] = {
+            "image": pil_imgs,
+            "prompt": None,
+            "prompt_embeds": pe,
+            "prompt_embeds_mask": pm,
+            "height": self.edit_size,
+            "width": self.edit_size,
+            "num_inference_steps": int(num_steps),
+            "true_cfg_scale": self.true_cfg_scale,
+            "generator": torch.Generator(device="cpu").manual_seed(int(seed)),
+        }
+        if self.true_cfg_scale > 1.0 and key in self._neg_cache:
+            npe_cpu, npm_cpu = self._neg_cache[key]
+            call_kwargs["negative_prompt"] = None
+            call_kwargs["negative_prompt_embeds"] = npe_cpu.to(device=self._target_dev, dtype=self.dtype)
+            call_kwargs["negative_prompt_embeds_mask"] = npm_cpu.to(device=self._target_dev)
+
+        # Ensure VAE_IMAGE_SIZE matches self.edit_size for every call
+        self._qmod.VAE_IMAGE_SIZE = self.edit_size * self.edit_size
+        with torch.inference_mode():
+            out = self.pipe(**call_kwargs)
+        gen_img = out.images[0].convert("RGB")
+        if not _VisualClozeEditor._is_valid_image(gen_img):
+            print(f"[edit/qwen_image_edit] WARNING: invalid/constant output for {ex_id}/{mode}; skipping.", flush=True)
             return None
 
+        T_rgb = T.convert("RGB")
         if crop_t is not None:
             x0, y0, x1, y1 = crop_t
             full = T_rgb.copy()
-            patch = gen_panel.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
+            patch = gen_img.resize((x1 - x0, y1 - y0), Image.Resampling.BICUBIC)
             full.paste(patch, (x0, y0))
             return full
-        return gen_panel.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+        return gen_img.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
 
 
 # ---------------------------------------------------------------------------
@@ -2883,11 +2802,12 @@ def run_edit_pass(
     redux_model: str = DEFAULT_FLUX_REDUX_MODEL,
     redux_scale: float = 1.0,
     ff_guidance: float = 30.0,
-    et_base_model: str = DEFAULT_EDIT_TRANSFER_BASE,
-    et_lora_model: str = DEFAULT_EDIT_TRANSFER_LORA,
-    et_lora_weight: str = DEFAULT_EDIT_TRANSFER_WEIGHT,
-    et_size: int = 0,
-    et_modes: Sequence[str] = ("crop_g1", "crop_g2", "full_g1"),
+    qwen_model: str = DEFAULT_QWEN_EDIT_MODEL,
+    qwen_size: int = 512,
+    qwen_modes: Sequence[str] = ("3img_crop", "3img_full", "1img_crop"),
+    qwen_lightning: bool = True,
+    qwen_steps: int = 0,
+    qwen_cfg: float = 4.0,
     use_vlm: bool = True,
     ip_scale: float = 0.70,
     edit_size: int = 512,
@@ -2923,19 +2843,19 @@ def run_edit_pass(
     needs_prompts = (
         (backend in ("flowedit", "ipadapter"))
         or (backend == "flux_kontext" and ("instruct" in fk_modes))
-        or (backend in ("flux_fill_redux", "edit_transfer") and use_vlm)
+        or (backend in ("flux_fill_redux", "qwen_image_edit") and use_vlm)
     )
     prompts: Dict[str, Dict[str, object]] = {}
     if needs_prompts:
         if prompts_path is None:
-            if backend in ("flux_fill_redux", "edit_transfer"):
+            if backend in ("flux_fill_redux", "qwen_image_edit"):
                 use_vlm = False
             else:
                 raise FileNotFoundError("Missing prompts_path for instruction/text-conditioned backend.")
         else:
             p_path = Path(prompts_path)
             if not p_path.is_file():
-                if backend in ("flux_fill_redux", "edit_transfer"):
+                if backend in ("flux_fill_redux", "qwen_image_edit"):
                     print(f"[edit/{backend}] No {p_path} found; running in 100% zero-VLM visual mode!", flush=True)
                     use_vlm = False
                 else:
@@ -3054,10 +2974,15 @@ def run_edit_pass(
             f"{ff_model} + {redux_model} (size={editor.edit_size}, quant={editor.quant}, "
             f"redux_scale={redux_scale}, vlm={bool(use_vlm and prompts)})"
         )
-    elif backend == "edit_transfer":
-        et_prompts_by_id: Dict[str, str] = {}
+    elif backend == "qwen_image_edit":
+        qwen_jobs: List[Tuple[str, str, List[Image.Image], str]] = []
+        qwen_inputs_cache: Dict[Tuple[str, str], Tuple[List[Image.Image], Optional[Tuple[int, int, int, int]]]] = {}
         non_compliant = []
-        for ex_id, _ in examples:
+        for ex_id, ex_path in examples:
+            if resume and (out_root / ex_id / "image.png").is_file():
+                continue
+            ex_tmp = load_example(ex_path)
+            mt_tmp, _ = _load_loc_prediction(loc_root, ex_id)
             pinfo = prompts.get(ex_id, {})
             if use_vlm and pinfo and pinfo.get("source_only") is not True:
                 non_compliant.append(ex_id)
@@ -3071,26 +2996,37 @@ def run_edit_pass(
                 if use_vlm
                 else ""
             )
-            et_prompts_by_id[ex_id] = _EditTransferEditor.build_prompt(desc)
+            for qm in qwen_modes:
+                qm_str = str(qm)
+                pil_imgs, p_str, crop_t = _QwenImageEditEditor.prepare_mode_inputs(
+                    S=ex_tmp["S"],
+                    Sp=ex_tmp["Sp"],
+                    MS=ex_tmp["MS"],
+                    T=ex_tmp["T"],
+                    MT_pred=mt_tmp,
+                    mode=qm_str,
+                    source_desc=desc,
+                )
+                qwen_jobs.append((ex_id, qm_str, pil_imgs, p_str))
+                qwen_inputs_cache[(ex_id, qm_str)] = (pil_imgs, crop_t)
         if non_compliant:
             print(
-                f"[edit/edit_transfer] WARNING: {len(non_compliant)} cached prompts lack source_only=True "
+                f"[edit/qwen_image_edit] WARNING: {len(non_compliant)} cached prompts lack source_only=True "
                 f"(e.g. {non_compliant[:3]}). Re-run with --vlm-source-only or --no-vlm for Slide-13 compliance!",
                 flush=True,
             )
-        editor = _EditTransferEditor(
-            prompts_by_id=et_prompts_by_id,
-            base_model=et_base_model,
-            lora_model=et_lora_model,
-            lora_weight=et_lora_weight,
-            grid_size=et_size,
+        eff_qwen_steps = int(qwen_steps) if int(qwen_steps) > 0 else (8 if qwen_lightning else 20)
+        editor = _QwenImageEditEditor(
+            encode_jobs=qwen_jobs,
+            model_id=qwen_model,
+            edit_size=qwen_size,
+            use_lightning=qwen_lightning,
+            true_cfg_scale=qwen_cfg,
             device=dev,
-            quant=vc_quant,
-            dtype_mode=vc_dtype,
         )
         active_model_name = (
-            f"{et_base_model} + {et_lora_model}/{et_lora_weight} "
-            f"(grid={editor.grid_size}, quant={editor.quant}, modes={list(et_modes)}, vlm={bool(use_vlm and prompts)})"
+            f"{qwen_model} (size={editor.edit_size}, lightning={qwen_lightning}, "
+            f"steps={eff_qwen_steps}, modes={list(qwen_modes)}, vlm={bool(use_vlm and prompts)})"
         )
     elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
@@ -3253,47 +3189,32 @@ def run_edit_pass(
                         tag = f"ff_{fmode}_s{k_idx}" if ff_modes.count(fmode) > 1 else f"ff_{fmode}"
                         cand_names.append(tag)
                         cand_imgs.append(comp_ed)
-                elif backend == "edit_transfer":
+                elif backend == "qwen_image_edit":
                     mt_frac = float(mt_pred.mean())
-                    et_feather = 0.0 if mt_frac < 0.03 else feather_px
-                    et_outward = 0 if mt_frac > 0.25 else eff_dilate_px
+                    q_feather = 0.0 if mt_frac < 0.03 else feather_px
+                    q_outward = 0 if mt_frac > 0.25 else eff_dilate_px
 
-                    for k_idx, emode in enumerate(et_modes):
-                        em = str(emode)
-                        if em == "crop_g1":
-                            use_crop_flag, g_val, univ_flag = True, 1.0, False
-                        elif em == "crop_g2":
-                            use_crop_flag, g_val, univ_flag = True, 2.5, False
-                        elif em == "crop_vis":
-                            use_crop_flag, g_val, univ_flag = True, 1.0, True
-                        elif em == "full_g1":
-                            use_crop_flag, g_val, univ_flag = False, 1.0, False
-                        elif em == "full_g2":
-                            use_crop_flag, g_val, univ_flag = False, 2.5, False
-                        elif em == "full_vis":
-                            use_crop_flag, g_val, univ_flag = False, 1.0, True
-                        else:
-                            use_crop_flag, g_val, univ_flag = True, 1.0, False
-
+                    for k_idx, qmode in enumerate(qwen_modes):
+                        qm_str = str(qmode)
+                        cached = qwen_inputs_cache.get((ex_id, qm_str))
+                        if cached is None:
+                            continue
+                        pil_imgs, crop_t = cached
                         raw_ed = editor.edit(
                             ex_id=ex_id,
-                            S=ex["S"],
-                            Sp=ex["Sp"],
-                            MS=ex["MS"],
+                            mode=qm_str,
+                            pil_imgs=pil_imgs,
                             T=ex["T"],
-                            MT_pred=mt_pred,
-                            use_crop=use_crop_flag,
-                            use_universal_prompt=univ_flag,
-                            num_steps=num_steps,
-                            guidance_scale=g_val,
+                            crop_t=crop_t,
+                            num_steps=eff_qwen_steps,
                             seed=seed + 1000 * k_idx + idx,
                         )
                         if raw_ed is None:
                             continue
                         comp_ed = composite_with_background(
-                            raw_ed, ex["T"], mt_pred, feather_px=et_feather, outward_px=et_outward
+                            raw_ed, ex["T"], mt_pred, feather_px=q_feather, outward_px=q_outward
                         )
-                        cand_names.append(f"et_{em}")
+                        cand_names.append(f"qwen_{qm_str}")
                         cand_imgs.append(comp_ed)
                 else:
                     for k_idx, tmax in enumerate(t_max_list):
@@ -3557,7 +3478,7 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
     parser.add_argument(
         "--backend",
-        choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext", "flux_fill_redux", "edit_transfer"],
+        choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext", "flux_fill_redux", "qwen_image_edit"],
         default="flowedit",
         help="Editing backend for Pass 2",
     )
@@ -3579,17 +3500,18 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--redux-model", default=DEFAULT_FLUX_REDUX_MODEL, help="FLUX.1-Redux HF model id (for --backend flux_fill_redux)")
     parser.add_argument("--redux-scale", type=float, default=1.0, help="FLUX.1-Redux visual embedding strength (default: 1.0)")
     parser.add_argument("--ff-guidance", type=float, default=30.0, help="FLUX.1-Fill guidance scale (default: 30.0)")
-    parser.add_argument("--et-base-model", default=DEFAULT_EDIT_TRANSFER_BASE, help="Base FLUX model for --backend edit_transfer")
-    parser.add_argument("--et-lora-model", default=DEFAULT_EDIT_TRANSFER_LORA, help="HF LoRA repo for --backend edit_transfer")
-    parser.add_argument("--et-lora-weight", default=DEFAULT_EDIT_TRANSFER_WEIGHT, help="LoRA weight filename for --backend edit_transfer")
-    parser.add_argument("--et-size", type=int, default=0, help="EditTransfer 2x2 grid size (0=auto: 1024 on L4, 768 on T4; or 768 for faster L4)")
+    parser.add_argument("--qwen-model", default=DEFAULT_QWEN_EDIT_MODEL, help="HF model id for --backend qwen_image_edit")
+    parser.add_argument("--qwen-size", type=int, default=512, help="Qwen-Image-Edit output/VAE size (512 fits T4 & L4 fast; 768 for L4)")
     parser.add_argument(
-        "--et-modes",
+        "--qwen-modes",
         nargs="+",
-        choices=["crop_g1", "crop_g2", "crop_vis", "full_g1", "full_g2", "full_vis"],
-        default=["crop_g1", "crop_g2", "full_g1"],
-        help="EditTransfer candidate modes to generate and rerank",
+        choices=["3img_crop", "3img_full", "3img_vis", "1img_crop", "1img_full"],
+        default=["3img_crop", "3img_full", "1img_crop"],
+        help="Qwen-Image-Edit candidate modes to generate and rerank",
     )
+    parser.add_argument("--no-qwen-lightning", action="store_true", help="Disable 8-step Lightning LoRA and run full CFG steps")
+    parser.add_argument("--qwen-steps", type=int, default=0, help="Override inference steps for qwen_image_edit (0=auto: 8 lightning, 20 CFG)")
+    parser.add_argument("--qwen-cfg", type=float, default=4.0, help="true_cfg_scale when --no-qwen-lightning is set")
     parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=28)
@@ -3638,7 +3560,7 @@ def main(argv: Optional[Sequence[str]] = None):
     run_prompts_needed = (
         (args.backend in ("flowedit", "ipadapter"))
         or (args.backend == "flux_kontext" and ("instruct" in args.fk_modes))
-        or (args.backend in ("flux_fill_redux", "edit_transfer") and not args.no_vlm)
+        or (args.backend in ("flux_fill_redux", "qwen_image_edit") and not args.no_vlm)
     )
     if args.stage in ("all", "prompts") and run_prompts_needed:
         run_prompt_pass(
@@ -3647,7 +3569,7 @@ def main(argv: Optional[Sequence[str]] = None):
             loc_dir=args.loc_dir,
             prompts_path=prompts_path,
             vlm_model=args.vlm_model,
-            source_only=bool(args.vlm_source_only or args.backend in ("flux_kontext", "flux_fill_redux", "edit_transfer")),
+            source_only=bool(args.vlm_source_only or args.backend in ("flux_kontext", "flux_fill_redux", "qwen_image_edit")),
             limit=args.limit,
             only_ids=active_ids,
             device=args.device,
@@ -3677,11 +3599,12 @@ def main(argv: Optional[Sequence[str]] = None):
             redux_model=args.redux_model,
             redux_scale=args.redux_scale,
             ff_guidance=args.ff_guidance,
-            et_base_model=args.et_base_model,
-            et_lora_model=args.et_lora_model,
-            et_lora_weight=args.et_lora_weight,
-            et_size=args.et_size,
-            et_modes=args.et_modes,
+            qwen_model=args.qwen_model,
+            qwen_size=args.qwen_size,
+            qwen_modes=args.qwen_modes,
+            qwen_lightning=not args.no_qwen_lightning,
+            qwen_steps=args.qwen_steps,
+            qwen_cfg=args.qwen_cfg,
             use_vlm=not args.no_vlm,
             ip_scale=args.ip_scale,
             edit_size=args.edit_size,
