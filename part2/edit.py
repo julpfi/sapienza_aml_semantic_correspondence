@@ -184,14 +184,19 @@ def smart_reference_crop(
     Sp: Image.Image,
     MS: np.ndarray,
     S: Optional[Image.Image] = None,
-    pad_frac: float = 0.12,
-    min_side: int = 48,
+    pad_frac: float = 0.05,
+    min_side: int = 16,
 ) -> Image.Image:
-    """Clean visual reference crop of S'[clean(MS)] on neutral gray 128 for Redux / IP-Adapter.
+    """Clean, zero-gray visual reference crop of S'[clean(MS)] for Redux / IP-Adapter.
 
-    Strips the 1px MS border bug and, when a multi-component mask is sparse inside its bounding box
-    (e.g. two thin suit lapels or two distant eyes leaving >78% gray fill), focuses on the component
-    with the highest edit energy so SigLIP / CLIP sees a crisp, high-fill visual patch.
+    Fixes the dead-gray SigLIP poisoning bug where thin or multi-component masks previously
+    filled 75-94% of the crop with flat RGB(128,128,128):
+      1. Strips the 1px MS border bug and, when a multi-component mask is sparse (fill < 35%),
+         focuses on the single highest-edit-energy component.
+      2. Fills outside-mask pixels with the foreground median color (never dead gray 128).
+      3. For thin wide/tall strips (aspect > 2.2, e.g. shoe soles, cushions, laces, piano legs),
+         crops tightly and tiles along the short axis so SigLIP sees 100% real material/texture.
+      4. Uses tight framing (min_side=16, pad_frac=0.05) so tiny eyes/beaks fill the frame.
     """
     from part2.localize import connected_components
 
@@ -202,34 +207,60 @@ def smart_reference_crop(
     focus_mask = m
 
     ys, xs = np.nonzero(m)
-    if len(xs) > 0:
-        bw = int(xs.max()) - int(xs.min()) + 1
-        bh = int(ys.max()) - int(ys.min()) + 1
-        fill_ratio = float(m.sum()) / float(max(1, bw * bh))
-        labels, n_cc = connected_components(m)
-        if n_cc > 1 and fill_ratio < 0.22:
-            diff_map = (
-                np.abs(sp_arr.astype(np.float32) - np.asarray(S.convert("RGB"), dtype=np.float32)).mean(axis=-1)
-                if S is not None
-                else np.ones_like(m, dtype=np.float32)
-            )
-            best_c = None
-            best_energy = -1.0
-            for cid in range(1, n_cc + 1):
-                cm = labels == cid
-                if int(cm.sum()) < 12:
-                    continue
-                energy = float(diff_map[cm].sum())
-                if energy > best_energy:
-                    best_energy = energy
-                    best_c = cm
-            if best_c is not None:
-                focus_mask = best_c
+    if len(xs) == 0:
+        return Sp.convert("RGB").resize((256, 256), Image.Resampling.BICUBIC)
 
-    if focus_mask.any():
-        sp_arr[~focus_mask] = 128
-    vis = Image.fromarray(sp_arr, mode="RGB")
-    return _tight_crop_square(vis, focus_mask, pad_frac=pad_frac, min_side=min_side)
+    bw = int(xs.max()) - int(xs.min()) + 1
+    bh = int(ys.max()) - int(ys.min()) + 1
+    fill_ratio = float(m.sum()) / float(max(1, bw * bh))
+    labels, n_cc = connected_components(m)
+    if n_cc > 1 and fill_ratio < 0.35:
+        diff_map = (
+            np.abs(sp_arr.astype(np.float32) - np.asarray(S.convert("RGB"), dtype=np.float32)).mean(axis=-1)
+            if S is not None
+            else np.ones_like(m, dtype=np.float32)
+        )
+        best_c = None
+        best_energy = -1.0
+        for cid in range(1, n_cc + 1):
+            cm = labels == cid
+            if int(cm.sum()) < 10:
+                continue
+            energy = float(diff_map[cm].sum())
+            if energy > best_energy:
+                best_energy = energy
+                best_c = cm
+        if best_c is not None:
+            focus_mask = best_c
+            ys, xs = np.nonzero(focus_mask)
+
+    fg_med = np.median(sp_arr[focus_mask], axis=0).round().astype(np.uint8)
+    sp_arr[~focus_mask] = fg_med
+
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    bw, bh = x1 - x0, y1 - y0
+    aspect = max(bw, bh) / float(max(1, min(bw, bh)))
+
+    if aspect > 2.2:
+        strip = sp_arr[y0:y1, x0:x1]
+        side = max(bw, bh)
+        if bw >= bh:
+            reps = int(np.ceil(side / float(bh)))
+            tiled = np.tile(strip, (reps, 1, 1))[:side, :side]
+        else:
+            reps = int(np.ceil(side / float(bw)))
+            tiled = np.tile(strip, (1, reps, 1))[:side, :side]
+        return Image.fromarray(tiled, mode="RGB").resize((256, 256), Image.Resampling.BICUBIC)
+
+    side = max(int(min_side), int(round(max(bw, bh) * (1.0 + 2.0 * pad_frac))))
+    side = min(side, IMAGE_SIZE)
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    left = max(0, min(IMAGE_SIZE - side, cx - side // 2))
+    top = max(0, min(IMAGE_SIZE - side, cy - side // 2))
+    return Image.fromarray(sp_arr[top : top + side, left : left + side], mode="RGB").resize(
+        (256, 256), Image.Resampling.BICUBIC
+    )
 
 
 def _rgb_to_lab_approx(rgb_u8: np.ndarray) -> np.ndarray:
@@ -397,7 +428,7 @@ def make_vlm_inputs(
 
 
 def parse_vlm_json(text: str) -> Dict[str, str]:
-    """Robustly extract {observed_change, edit_instruction, src_prompt, edit_prompt, edit_type} from VLM output."""
+    """Robustly extract {observed_change, edit_instruction, after_appearance, src_prompt, edit_prompt, edit_type}."""
     cleaned = text.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -408,21 +439,23 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
             obj = json.loads(match.group(0))
             obs = str(obj.get("observed_change", "")).strip()
             inst = str(obj.get("edit_instruction", "")).strip()
+            after_app = str(obj.get("after_appearance", "")).strip()
             src_p = str(obj.get("src_prompt", "")).strip()
             ed_p = str(obj.get("edit_prompt", "")).strip()
             etype = str(obj.get("edit_type", "other")).strip().lower()
             if etype not in {"color", "removal", "replace", "style", "none", "other"}:
                 etype = "other"
-            if (src_p and ed_p) or inst or obs:
+            if (src_p and ed_p) or inst or obs or after_app:
                 if not inst:
-                    inst = obs or ed_p
+                    inst = obs or after_app or ed_p
                 if not src_p:
                     src_p = "A photograph of the object part."
                 if not ed_p:
-                    ed_p = inst or obs or "A modified photograph of the object part."
+                    ed_p = after_app or inst or obs or "A modified photograph of the object part."
                 return {
                     "observed_change": obs,
                     "edit_instruction": inst,
+                    "after_appearance": after_app,
                     "src_prompt": src_p,
                     "edit_prompt": ed_p,
                     "edit_type": etype,
@@ -432,22 +465,25 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
 
     obs_m = re.search(r"observed_change[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     inst_m = re.search(r"edit_instruction[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
+    app_m = re.search(r"after_appearance[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     src_m = re.search(r"src_prompt[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     ed_m = re.search(r"edit_prompt[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
     et_m = re.search(r"edit_type[\"']?\s*[:=]\s*[\"']([^\"'\n]+)", cleaned, flags=re.IGNORECASE)
 
     obs = obs_m.group(1).strip() if obs_m else ""
     inst = inst_m.group(1).strip() if inst_m else ""
+    after_app = app_m.group(1).strip() if app_m else ""
     src_p = src_m.group(1).strip() if src_m else "A photograph of a scene."
-    ed_p = ed_m.group(1).strip() if ed_m else (inst or obs or "A modified photograph of the scene.")
+    ed_p = ed_m.group(1).strip() if ed_m else (after_app or inst or obs or "A modified photograph of the scene.")
     etype = et_m.group(1).strip().lower() if et_m else "other"
     if etype not in {"color", "removal", "replace", "style", "none", "other"}:
         etype = "other"
-    if not inst and (obs or ed_m):
-        inst = obs or ed_p
+    if not inst and (obs or after_app or ed_m):
+        inst = obs or after_app or ed_p
     return {
         "observed_change": obs,
         "edit_instruction": inst,
+        "after_appearance": after_app,
         "src_prompt": src_p,
         "edit_prompt": ed_p,
         "edit_type": etype,
@@ -499,10 +535,13 @@ Step-by-step analysis (look VERY carefully at the bright un-dimmed region of Ima
    - NEVER use "left", "right", or "one of the" (apply the change to the visible part type so symmetric/flipped subjects still match).
    - Specify exact color/shade, pattern, or material (e.g. "bright cyan-blue", "black-and-white checkerboard pattern", "woven straw"). If removal, say "Remove the <generic part> completely and seamlessly fill with the surrounding natural background".
    - NEVER use words like "source", "target", "outline", "mask", "highlight", "dimmed", or "image 1/2".
-4. Write "src_prompt" and "edit_prompt": two short generic phrases describing that part BEFORE and AFTER the edit.
+4. Write "after_appearance": a vivid, purely descriptive noun phrase (6-18 words) describing ONLY the FINAL visual appearance of the edited region in Image 2 as a caption for an inpainting model (exact color/shade, material, surface texture, pattern, or replacement object — e.g. "glossy bright crimson red circular plastic cap", "black and white checkerboard fabric visor", "white unicorn with a spiraling horn").
+   - NEVER use action verbs like "change", "turn", "replace", "add", or mention the OLD color/appearance from Image 1.
+   - If edit_type is "removal", set "after_appearance" to "".
+5. Write "src_prompt" and "edit_prompt": two short generic phrases describing that part BEFORE and AFTER the edit.
 
 Respond ONLY with valid JSON:
-{"edit_type": "...", "observed_change": "...", "edit_instruction": "...", "src_prompt": "...", "edit_prompt": "..."}"""
+{"edit_type": "...", "observed_change": "...", "edit_instruction": "...", "after_appearance": "...", "src_prompt": "...", "edit_prompt": "..."}"""
 
 
 class _VlmEditDescriber:
@@ -2526,13 +2565,16 @@ def run_edit_pass(
             if resume and (out_root / ex_id / "image.png").is_file():
                 continue
             ex_tmp = load_example(ex_path)
-            ref_crop = smart_reference_crop(ex_tmp["Sp"], ex_tmp["MS"], S=ex_tmp["S"], pad_frac=0.12, min_side=48)
+            ref_crop = smart_reference_crop(ex_tmp["Sp"], ex_tmp["MS"], S=ex_tmp["S"], pad_frac=0.05, min_side=16)
             pinfo = prompts.get(ex_id, {})
             if use_vlm and pinfo and pinfo.get("source_only") is not True:
                 non_compliant.append(ex_id)
+            # FLUX.1-Fill-dev is an inpainting model trained on descriptive captions of the FINAL appearance,
+            # so prefer after_appearance (no "before" color words / action verbs) when available.
             p_str = (
                 str(
-                    pinfo.get("edit_instruction")
+                    pinfo.get("after_appearance")
+                    or pinfo.get("edit_instruction")
                     or pinfo.get("observed_change")
                     or pinfo.get("edit_prompt")
                     or ""
@@ -2685,14 +2727,17 @@ def run_edit_pass(
                             cand_names.append(tag)
                             cand_imgs.append(comp_ed)
                 elif backend == "flux_fill_redux":
-                    px_rem = is_pixel_removal_candidate(ex["S"], ex["Sp"], ex["MS"])
-                    is_rem = (str(edit_type).lower() == "removal") or px_rem
-                    if is_rem:
+                    # Never let pixel heuristics disable text/redux_hyb (had 23/99 false positives on test!).
+                    # When VLM detected a genuine removal, include "removal" ALONGSIDE text & redux_vis so
+                    # the CLIP-delta reranker chooses removal only when it truly beats editing.
+                    vlm_is_rem = str(edit_type).lower() == "removal"
+                    if ex_id in editor._hyb_cache:
+                        if vlm_is_rem:
+                            ff_modes = ["removal", "text", "redux_vis"]
+                        else:
+                            ff_modes = ["redux_vis", "redux_hyb", "text"]
+                    elif vlm_is_rem or (not use_vlm and is_pixel_removal_candidate(ex["S"], ex["Sp"], ex["MS"])):
                         ff_modes = ["removal", "redux_vis"]
-                    elif ex_id in editor._hyb_cache:
-                        # 3 complementary diffusion conditionings from one single FLUX.1-Fill-dev model:
-                        #   redux_vis (pure SigLIP visual), redux_hyb (1.0 visual + 1.0 text), text (pure text)
-                        ff_modes = ["redux_vis", "redux_hyb", "text"]
                     else:
                         ff_modes = ["redux_vis", "redux_vis"]
 

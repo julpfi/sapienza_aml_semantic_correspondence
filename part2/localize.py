@@ -500,6 +500,8 @@ class Part2Localizer:
         min_sam_dice: float = 0.25,
         device: Optional[str] = None,
         part1_run: Optional[str] = None,
+        fuse_frozen: bool = False,
+        frozen_weight: float = 0.35,
     ):
         import torch
 
@@ -508,6 +510,7 @@ class Part2Localizer:
         self.prob_threshold = float(prob_threshold)
         self.area_prior_weight = float(area_prior_weight)
         self.min_sam_dice = float(min_sam_dice)
+        self.frozen_weight = float(np.clip(frozen_weight, 0.0, 1.0))
 
         self.dino = _DinoFeatureExtractor(
             model_id=dino_model,
@@ -516,6 +519,19 @@ class Part2Localizer:
             device=self.device,
             part1_run=part1_run,
         )
+        self.dino_frozen = None
+        if part1_run and fuse_frozen and self.frozen_weight > 0.0:
+            print(
+                f"[localize] Fusing Part 1 LoRA ({1.0 - self.frozen_weight:.2f}) + "
+                f"Frozen {dino_model} ({self.frozen_weight:.2f}) probability maps."
+            )
+            self.dino_frozen = _DinoFeatureExtractor(
+                model_id=dino_model,
+                image_size=image_size,
+                layers=layers,
+                device=self.device,
+                part1_run=None,
+            )
         self.sam = None
         if sam_model and str(sam_model).lower() != "none":
             self.sam = _SamRefiner(model_id=sam_model, device=self.device)
@@ -579,6 +595,10 @@ class Part2Localizer:
             ms_clean = np.asarray(MS, dtype=bool)
         feat_s, feat_t = self.dino.extract_pair(S, T)
         prob_map = transfer_mask_probs_np(feat_s, feat_t, ms_clean, temperature=self.temperature)
+        if self.dino_frozen is not None:
+            fs_frz, ft_frz = self.dino_frozen.extract_pair(S, T)
+            prob_frz = transfer_mask_probs_np(fs_frz, ft_frz, ms_clean, temperature=self.temperature)
+            prob_map = ((1.0 - self.frozen_weight) * prob_map + self.frozen_weight * prob_frz).astype(np.float32)
         raw_mask, comps = filter_prob_components(prob_map, ms_clean, prob_threshold=self.prob_threshold)
 
         if not comps:
@@ -741,6 +761,8 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--dino-model", default=DEFAULT_DINO_MODEL)
     parser.add_argument("--sam-model", default=DEFAULT_SAM_MODEL, help="HF SAM2/SAM model id, or 'none' for DINOv2-only")
     parser.add_argument("--part1-run", default=None, help="Optional Part 1 run_id (e.g. 20261123-115040_train) to use its LoRA backbone")
+    parser.add_argument("--fuse-frozen", action="store_true", help="Fuse Part 1 LoRA + frozen DINOv2-Large probability maps before SAM 2.1")
+    parser.add_argument("--frozen-weight", type=float, default=0.35, help="Weight on frozen DINOv2 prob map when --fuse-frozen is set (default: 0.35)")
     parser.add_argument("--image-size", type=int, default=644)
     parser.add_argument("--temperature", type=float, default=0.05)
     parser.add_argument("--prob-threshold", type=float, default=0.45)
@@ -767,6 +789,8 @@ def main(argv: Optional[Sequence[str]] = None):
         prob_threshold=args.prob_threshold,
         area_prior_weight=args.area_prior_weight,
         part1_run=args.part1_run,
+        fuse_frozen=args.fuse_frozen,
+        frozen_weight=args.frozen_weight,
     )
     run_localize(data_dir, args.split, args.out_dir, localizer, limit=args.limit, only_ids=active_ids)
 
