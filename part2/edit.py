@@ -2822,6 +2822,8 @@ def run_edit_pass(
     qwen_lightning: bool = True,
     qwen_steps: int = 0,
     qwen_cfg: float = 4.0,
+    ld_scales: Sequence[float] = (1.4, 1.8, 2.2),
+    ld_strengths: Sequence[float] = (0.15, 0.3),
     use_vlm: bool = True,
     ip_scale: float = 0.70,
     edit_size: int = 512,
@@ -3042,6 +3044,11 @@ def run_edit_pass(
             f"{qwen_model} (size={editor.edit_size}, lightning={qwen_lightning}, "
             f"steps={eff_qwen_steps}, modes={list(qwen_modes)}, vlm={bool(use_vlm and prompts)})"
         )
+    elif backend == "latent_diff":
+        from part2.latent_diff import LatentDiffEditor
+
+        editor = LatentDiffEditor(model_id=flow_model, edit_size=edit_size, device=dev)
+        active_model_name = f"{flow_model} latent_diff (scales={list(ld_scales)}, strengths={list(ld_strengths)})"
     elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
             edit_size=edit_size,
@@ -3230,6 +3237,26 @@ def run_edit_pass(
                         )
                         cand_names.append(f"qwen_{qm_str}")
                         cand_imgs.append(comp_ed)
+                elif backend == "latent_diff":
+                    # SD3.5 VAE latent difference + masked rectified-flow refinement (Julius's LD2 backend)
+                    mt_frac = float(mt_pred.mean())
+                    ld_feather = 0.0 if mt_frac < 0.03 else feather_px
+                    ld_outward = 0 if mt_frac > 0.25 else eff_dilate_px
+                    ld_state = editor.prepare(ex["S"], ex["Sp"], ex["MS"], ex["T"], mt_pred)
+                    ld_pairs = [(sc, st) for sc in ld_scales for st in ld_strengths] if ld_state is not None else []
+                    for k_idx, (ld_scale, ld_strength) in enumerate(ld_pairs):
+                        raw_ed = editor.render(
+                            ld_state,
+                            scale=float(ld_scale),
+                            strength=float(ld_strength),
+                            num_steps=num_steps,
+                            seed=seed + 1000 * k_idx + idx,
+                        )
+                        comp_ed = composite_with_background(
+                            raw_ed, ex["T"], mt_pred, feather_px=ld_feather, outward_px=ld_outward
+                        )
+                        cand_names.append(f"ld_x{float(ld_scale):.1f}_r{float(ld_strength):.2f}")
+                        cand_imgs.append(comp_ed)
                 else:
                     for k_idx, tmax in enumerate(t_max_list):
                         if backend == "ipadapter":
@@ -3395,13 +3422,16 @@ def run_ensemble_pass(
 
         cand_names: List[str] = []
         cand_imgs: List[Image.Image] = []
+        mt_frac = float(mt_pred.mean())
+        ens_feather = 0.0 if mt_frac < 0.03 else feather_px
+        ens_outward = 0 if mt_frac > 0.25 else outward_px
         for eroot in ens_roots:
             im_path = eroot / ex_id / "image.png"
             if im_path.is_file():
                 im = Image.open(im_path).convert("RGB")
-                # Preserve 100% alpha=1.0 inside mt_pred + smooth outward ring inside B_i's free 3px zone
+                # Adaptive outward ring: full alpha inside mt_pred, 0 outward on huge >25% masks to protect B
                 im = composite_with_background(
-                    im, ex["T"], mt_pred, feather_px=feather_px, outward_px=outward_px
+                    im, ex["T"], mt_pred, feather_px=ens_feather, outward_px=ens_outward
                 )
                 cand_names.append(eroot.parent.name if eroot.name in ("train_preds", "test_preds") else eroot.name)
                 cand_imgs.append(im)
@@ -3492,7 +3522,7 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--prompts-json", default=None, help="Path to cached edit_prompts.json")
     parser.add_argument(
         "--backend",
-        choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext", "flux_fill_redux", "qwen_image_edit"],
+        choices=["flowedit", "ipadapter", "visualcloze", "flux_kontext", "flux_fill_redux", "qwen_image_edit", "latent_diff"],
         default="flowedit",
         help="Editing backend for Pass 2",
     )
@@ -3527,6 +3557,8 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--qwen-steps", type=int, default=0, help="Override inference steps for qwen_image_edit (0=auto: 8 lightning, 20 CFG)")
     parser.add_argument("--qwen-cfg", type=float, default=4.0, help="true_cfg_scale when --no-qwen-lightning is set")
     parser.add_argument("--ip-scale", type=float, default=0.70, help="IP-Adapter visual reference scale (for --backend ipadapter)")
+    parser.add_argument("--ld-scales", type=float, nargs="+", default=[1.4, 1.8, 2.2], help="latent_diff: multipliers of transferred latent edit")
+    parser.add_argument("--ld-strengths", type=float, nargs="+", default=[0.15, 0.3], help="latent_diff: masked SD3.5 SDEdit start step fraction")
     parser.add_argument("--edit-size", type=int, default=512)
     parser.add_argument("--num-steps", type=int, default=28)
     parser.add_argument("--t-max", type=float, nargs="+", default=[0.65, 0.85], help="FlowEdit step frac or IP-Adapter inpaint strength")
@@ -3619,6 +3651,8 @@ def main(argv: Optional[Sequence[str]] = None):
             qwen_lightning=not args.no_qwen_lightning,
             qwen_steps=args.qwen_steps,
             qwen_cfg=args.qwen_cfg,
+            ld_scales=args.ld_scales,
+            ld_strengths=args.ld_strengths,
             use_vlm=not args.no_vlm,
             ip_scale=args.ip_scale,
             edit_size=args.edit_size,
