@@ -27,7 +27,9 @@ $$s_i = 0.30\,L_i + 0.50\,E_i + 0.20\,B_i$$
 | 1 | `SD3.5-Medium` Masked FlowEdit + Lab | Frozen DINOv2-L + SAM 2.1 | Legacy 4-img *(saw `T`)* | No (`lab`) | Colab T4 (`fp16`) | `0.50234` | First end-to-end submission (99-train `E = 0.1164`, `B = 0.9631`) |
 | 2 | Ensemble: `SD3.5` FlowEdit + `IP-Adapter-Plus` (`SDXL-Inpaint`) | Frozen DINOv2-L + SAM 2.1 | Legacy 4-img *(saw `T`)* | No (`lab`) | Colab T4 (`fp16`) | `0.51000` | Previous best; superseded by single-model `FF v3` |
 | 3 | `VisualCloze-384` (`3col + 2col`, NF4, 24 steps) + Lab | Part 1 LoRA + SAM 2.1 (`+2px`) | **None (zero VLM)** | No (`lab`) | Colab L4 (`bf16`, 70 s/img, 5.89 GB) | `0.49807` | Strong on bold patterns (`003`, `036`, `179`), under-edited tiny `< 2%` masks |
-| 4 | **`FLUX.1-Fill + Redux v3` (`redux_vis + redux_hyb + text`, NF4, 24 steps)** | **Part 1 LoRA + SAM 2.1** | **Source-only `(S, S')` *(never sees `T`)*** | **Yes (`--no-lab`)** | **Colab L4 (`bf16`, ~92 s/img, 5.90 GB)** | **`0.53327`** | **NEW BEST (+0.0233 over prev ensemble)! Single model, 100% pure diffusion, 100% Slide-13 compliant, fits T4 (5.90 GB)** |
+| 4 | `FLUX.1-Fill + Redux v3` (`redux_vis + redux_hyb + text`, NF4, 24 steps) | Part 1 LoRA + SAM 2.1 | Source-only `(S, S')` *(never sees `T`)* | **Yes (`--no-lab`)** | Colab L4 (`bf16`, ~92 s/img, 5.90 GB) | `0.53327` | Single model, 100% pure diffusion, fits T4 |
+| 5 | `Qwen-Image-Edit-2509-4bit` (8-step Lightning, `3img_crop+3img_full+1img_crop`) | **Fused LoRA+Frozen + SAM 2.1** | Source-only `(S, S')` *(never sees `T`)* | **Yes (`--no-lab`)** | Colab L4 (`51 s/img`, 11.83 GB) / 2× T4 | `0.55180` | **#1 single model** (+0.0185 over `FF v3`; `bench16 = 0.5883`, `E = 0.2795`) |
+| 6 | **`Qwen-Image-Edit-2509` + `latent_diff` (SD3.5 LD2)** | **Fused LoRA+Frozen + SAM 2.1** | Source-only `(S, S')` *(never sees `T`)* | **Yes (`--no-lab`)** | **Colab L4 (+10 min) / Kaggle 2× T4** | **`0.58450`** | **NEW BEST (+0.0327 over single Qwen, +0.0296 over prev team best `0.55490`!)** (`bench16 = 0.6171`, `E = 0.3362`, 8/8 win split) |
 
 ---
 
