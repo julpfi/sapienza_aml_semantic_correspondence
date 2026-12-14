@@ -9,9 +9,12 @@ nothing ever describes T (competition rule, slide 13).
                outside MS, so dz is the demonstrated edit in latent space.
     3. Align   dz is resampled onto T's crop by the affine map that sends the bounding box of MT_pred onto
                the bounding box of MS (per axis). Parts of MT_pred the warped MS does not cover get the mean
-               edit vector of MS, so a colour change still fills the whole target part.
+               edit vector of MS (averaged over the hard mask, so the blurred rim does not dilute it), so a
+               colour change still fills the whole target part.
     4. Paste   z = E(T) + scale * dz_T inside MT_pred (scale > 1 strengthens the edit: the metric penalises
-               edits weaker than the demonstration, not stronger ones).
+               edits weaker than the demonstration, not stronger ones). With `init_image` (G5, LD3 candidate)
+               the pasted latent is instead E(init_image inside MT_pred, T outside), e.g. a graph-spectral
+               colour transfer of the demonstration onto T (part2/analysis.py); the refinement is unchanged.
     5. Refine  masked SDEdit with the flow model: noise z to the step fraction `strength`
                (z_t = (1 - sigma) z + sigma eps), integrate the ODE dz/dsigma = v(z_t, t) back to sigma = 0
                with the empty prompt, and keep the latent outside the mask on E(T)'s noisy trajectory, so
@@ -99,6 +102,28 @@ def soft_mask_in_box(mask: np.ndarray, box: Box, h: int, w: int, dilate_px: int 
     return np.clip(np.asarray(pil.resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0, 0.0, 1.0)
 
 
+def mean_edit_vector(dz_raw, m_s):
+    """Mean latent edit [1, C, 1, 1] of dz_raw [1, C, h, w] over the hard source mask (m_s > 0.5).
+
+    The soft mask m_s [1, 1, h, w] is dilated and blurred, so its rim reaches cells where S' equals S and
+    dz is about 0; a soft-weighted mean is diluted by that rim (worst on tiny parts). Falls back to the
+    soft-weighted mean when no latent cell passes 0.5.
+    """
+    hard = (m_s > 0.5).to(dz_raw.dtype)
+    if float(hard.sum()) > 0:
+        return (dz_raw * hard).sum(dim=(2, 3), keepdim=True) / hard.sum()
+    return (dz_raw * m_s).sum(dim=(2, 3), keepdim=True) / m_s.sum().clamp_min(1e-6)
+
+
+def composite_inside(init_image: np.ndarray, T: Image.Image, mask: np.ndarray) -> Image.Image:
+    """init_image [256, 256, 3] uint8 inside mask, T elsewhere (the G5 initialisation never touches the background)."""
+    t = np.asarray(T.convert("RGB"), dtype=np.uint8)
+    init = np.asarray(init_image, dtype=np.uint8)
+    if init.shape != t.shape:
+        raise ValueError(f"init_image must be {t.shape} uint8 RGB, got {init.shape}")
+    return Image.fromarray(np.where(np.asarray(mask, dtype=bool)[..., None], init, t), mode="RGB")
+
+
 # ---------------------------------------------------------------------------
 # Editor
 # ---------------------------------------------------------------------------
@@ -111,6 +136,7 @@ class LatentDiffState:
     z_t: object        # torch [1, C, h, w]: E(T crop)
     dz_t: object       # torch [1, C, h, w]: aligned edit, zero outside MT_pred
     m_t: object        # torch [1, 1, h, w]: soft MT_pred in the latent grid (regeneration region)
+    mt: Optional[np.ndarray] = None  # [256, 256] bool MT_pred, for the init_image composite
 
 
 class LatentDiffEditor:
@@ -186,7 +212,7 @@ class LatentDiffEditor:
         m_t = torch.from_numpy(soft_mask_in_box(mt, box_t, h, w, dilate_px=3, blur_px=2.0))[None, None].to(self.device)
 
         dz_s = (z_sp - z_s) * m_s                                         # demonstrated edit, inside MS only
-        mean_dz = dz_s.sum(dim=(2, 3), keepdim=True) / m_s.sum().clamp_min(1e-6)
+        mean_dz = mean_edit_vector(z_sp - z_s, m_s)
         grid = torch.from_numpy(affine_sampling_grid(bbox_in_box_normalized(mt, box_t),
                                                      bbox_in_box_normalized(ms, box_s), h, w))[None].to(self.device)
         warped_dz = F.grid_sample(dz_s, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
@@ -195,15 +221,23 @@ class LatentDiffEditor:
         # (warped_dz already carries the soft coverage, since dz_s was multiplied by m_s).
         cover = warped_m.clamp(0.0, 1.0)
         dz_t = (warped_dz + (1.0 - cover) * mean_dz) * m_t
-        return LatentDiffState(T=T, box_t=box_t, z_t=z_t, dz_t=dz_t, m_t=m_t)
+        return LatentDiffState(T=T, box_t=box_t, z_t=z_t, dz_t=dz_t, m_t=m_t, mt=mt)
 
     # ---- steps 4-6: paste, refine, decode ----
     def render(self, state: LatentDiffState, scale: float = 1.0, strength: float = 0.15,
-               num_steps: int = 28, seed: int = 42) -> Image.Image:
-        """One candidate: T with the pasted (and optionally flow-refined) edit, 256 px, crop pasted back into T."""
+               num_steps: int = 28, seed: int = 42, init_image: Optional[np.ndarray] = None) -> Image.Image:
+        """One candidate: T with the pasted (and optionally flow-refined) edit, 256 px, crop pasted back into T.
+
+        init_image: optional [256, 256, 3] uint8 RGB. When given, the pasted latent is E(init_image composited
+        inside MT_pred) and `scale` is ignored; the masked refinement is the same.
+        """
         import torch
 
-        z_edit = state.z_t + float(scale) * state.dz_t
+        if init_image is not None:
+            mt = state.mt if state.mt is not None else np.ones((IMAGE_SIZE, IMAGE_SIZE), dtype=bool)
+            z_edit = self._encode(composite_inside(init_image, state.T, mt), state.box_t)
+        else:
+            z_edit = state.z_t + float(scale) * state.dz_t
         if strength > 0:
             z_edit = self._refine(z_edit, state.z_t, state.m_t, float(strength), int(num_steps), int(seed))
         crop = self._decode(z_edit)

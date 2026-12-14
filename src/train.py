@@ -11,7 +11,9 @@ Optimiser: AdamW (weight_decay) with OneCycleLR over all updates: warmup for war
 pair_batch: one item = one image pair with all its queries (src/pair_batch.py), one backbone pass per
     image; batches and effective batch count pairs (pair_effective_batch), the loss of an update is the
     mean over its queries, and hard_neg_weight > 1 adds hard negatives (src/models/loss.py).
-train_mode="lora": only the LoRA weights (src/models/lora.py); fusion="adapter" also trains model.fusion.
+train_mode="lora": only the LoRA weights (src/models/lora.py); fusion="adapter" / "adapter_mix" also trains model.fusion.
+wd_exclude_norm_bias: every group is split into "<name>" (weight decay) and "<name>_nodecay" (biases, norm weights,
+    the fusion mix conv weight; weight decay 0), same peak lr.
 ema_decay > 0: an EMA of the trained weights (src/utils/ema.py) is validated and saved as best.pt.
 Each epoch: validation PCK and its gain over the previous epoch against the 95% interval
 (history.json, W&B), best.pt when it improves, last.pt for --resume, early stop after
@@ -62,7 +64,9 @@ def configure_trainable(model, cfg):
     Head (only runs whose config has head != "none"): lr_head.
     train_mode "lora": one group with the LoRA weights (lr_lora) instead of the blocks and LayerNorm.
     train_mode "sd_adapter": frozen pure-SD backbone + lightweight residual adapter (lr_adapter).
-    fusion "adapter": one more group with model.fusion (lr_adapter). model.sd is never trained.
+    fusion "adapter" or "adapter_mix": one more group with model.fusion (lr_adapter). model.sd is never trained.
+    fusion "adapter_mix" with lr_mix: the mix conv is in its own group "mix" (lr_mix), not in "adapter".
+    wd_exclude_norm_bias: then split_weight_decay (below).
     """
     if cfg["train_mode"] not in TRAIN_MODES:
         raise ValueError(f"train_mode must be one of {TRAIN_MODES}, got {cfg['train_mode']!r}")
@@ -80,6 +84,7 @@ def configure_trainable(model, cfg):
         model.sd.requires_grad_(False)
 
     parts = [("head", model.head, cfg["lr_head"])] if cfg["head"] != "none" else []
+    # The LoRA weights sit inside the blocks: they get their own group.
     if model.backbone is not None and cfg["train_mode"] != "lora":
         blocks = list(model.backbone.blocks)
         parts += [(f"block_{len(blocks) - 1 - depth}", block, cfg["lr_backbone"] * cfg["layer_decay"] ** depth)
@@ -110,13 +115,40 @@ def configure_trainable(model, cfg):
             raise ValueError("train_mode='sd_adapter' requires backbone='sd'.")
         add_group("sd_adapter", list(model.sd_adapter.parameters()), cfg["lr_adapter"])
     if cfg["fusion"] in ("adapter", "adapter_mix"):
-        add_group("adapter", list(model.fusion.parameters()), cfg["lr_adapter"])
+        split_mix = cfg["fusion"] == "adapter_mix" and cfg.get("lr_mix") is not None
+        add_group("adapter", [p for name, p in model.fusion.named_parameters()
+                              if not (split_mix and name.startswith("mix."))], cfg["lr_adapter"])
+        if split_mix:
+            add_group("mix", list(model.fusion.mix.parameters()), cfg["lr_mix"])
     if cfg.get("cross_transform"):
         add_group("cross_transform", list(model.cross_transform.parameters()), cfg["lr_cross"])
     if not groups:
         raise ValueError("Nothing to train: train_mode='frozen' with head='none'. Use train_mode='finetune' "
                          "in BASE (src/config.py), or add head='linear' and lr_head for a head-only run.")
+    if cfg.get("wd_exclude_norm_bias"):
+        groups = split_weight_decay(groups, model, cfg["weight_decay"])
     return groups
+
+
+def split_weight_decay(groups, model, weight_decay):
+    """Split each group into "<name>" (weight_decay) and "<name>_nodecay" (0), both at the group's peak lr.
+    A group with no decayed parameter keeps its name (e.g. "mix"), so its W&B lr/<name> curve stays.
+
+    No decay for params with ndim <= 1 (biases, LayerNorm weights, mix logits) and for the fusion mix conv
+    weight: it starts at [I | I], and decay pulls it towards zero instead of towards that identity."""
+    mix = getattr(getattr(model, "fusion", None), "mix", None)
+    keep = {id(mix.weight)} if mix is not None else set()
+    out = []
+    for g in groups:
+        nodecay = [p for p in g["params"] if p.ndim <= 1 or id(p) in keep]
+        nodecay_ids = {id(p) for p in nodecay}
+        decay = [p for p in g["params"] if id(p) not in nodecay_ids]
+        if decay:
+            out.append({**g, "params": decay, "weight_decay": weight_decay})
+        if nodecay:
+            name = f"{g['name']}_nodecay" if decay else g["name"]
+            out.append({**g, "name": name, "params": nodecay, "weight_decay": 0.0})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +501,7 @@ def train(cfg, model, run_id, run_dir, resume=False):
                                **({"train/loss_temperature": temperature} if cfg["loss_temperature_start"] else {}),
                                "batch/effective": micro * accum,
                                **({"batch/queries": update_queries} if pair_mode else {}),
+                               **(model.fusion.mix_stats() if hasattr(model, "fusion") else {}),
                                "optim/grad_norm": grad_norm,
                                "optim/grad_clipped": float(grad_norm > cfg["grad_clip"])}, step=global_step)
             progress.set_postfix(loss_over_chance=f"{means.get('loss_over_chance', float('nan')):.3f}")

@@ -18,7 +18,12 @@ import torch.nn.functional as F
 
 from data.datasets import load_pair_source_xy
 from data.transforms import to_original
-from src.models.matching import cell_centers, choose_source, compute_similarity_map, locate, predict_from_features
+from src.models.matching import cell_centers, choose_source, compute_similarity_map, locate, predict_from_features, rerank_candidates
+
+
+STAGE1_KEYS = ("matcher", "soft_window", "soft_temperature", "feat_upsample", "csls_weight", "csls_k",
+               "graph_smooth_t", "graph_smooth_steps", "cycle_check_weight", "pair_consistency_topk",
+               "zoom_margin", "zoom_min_frac", "zoom_pct_low", "zoom_pct_high", "zoom_max_area")
 
 
 def bbox_crop(img, pts, margin=0.25, min_frac=0.20, pct_low=5.0, pct_high=95.0, max_area=1.0):
@@ -93,12 +98,15 @@ def predict_with_zoom(model, sample, cfg, cache=None):
     src_chosen, trg_chosen, flipped = _stage1_pair(model, sample, cfg, cache)
     src_wh, trg_wh = sample["src_img"].size, sample["trg_img"].size
     size = int(cfg["image_size"])
+    # Stage 1 (coarse_ctx, crop boxes) depends on every matching and zoom setting, so they are part of the key:
+    # a sweep shares one cache across settings.
+    setting = tuple(cfg.get(k) for k in STAGE1_KEYS)
     pair_key = ("zoom_pair", str(sample["pair_id"]), sample["src_image"], sample["trg_image"],
-                size, bool(flipped))
+                size, bool(flipped), setting)
 
     cached = cache.get(pair_key) if cache is not None else None
     if cached is not None:
-        sbox, tbox, fs2, ft2, ctx_xy = cached
+        sbox, tbox, fs2, ft2, ctx_xy, coarse_ctx = cached
     else:
         ctx_xy = load_pair_source_xy(cfg, sample["pair_id"], fallback_xy=sample["src_xy"][None])
         coarse_ctx = predict_from_features(src_chosen, trg_chosen, ctx_xy, src_wh, trg_wh, cfg, flipped)
@@ -119,14 +127,15 @@ def predict_with_zoom(model, sample, cfg, cache=None):
             if not (full_src and full_trg):
                 fs2, ft2 = model.pair_features(fs2, ft2)
         if cache is not None:
-            cache.put(pair_key, (sbox, tbox, fs2, ft2, ctx_xy))
+            cache.put(pair_key, (sbox, tbox, fs2, ft2, ctx_xy, coarse_ctx))
 
     sc_wh = (sbox[2] - sbox[0], sbox[3] - sbox[1])
     tc_wh = (tbox[2] - tbox[0], tbox[3] - tbox[1])
     q_in = np.asarray(sample["src_xy"], dtype=np.float32) - np.array(sbox[:2], dtype=np.float32)
     inside = (0.0 <= q_in[0] < sc_wh[0]) and (0.0 <= q_in[1] < sc_wh[1])
     if not inside:
-        pred = predict_from_features(src_chosen, trg_chosen, sample["src_xy"][None], src_wh, trg_wh, cfg, flipped)
+        pred = predict_from_features(src_chosen, trg_chosen, sample["src_xy"][None], src_wh, trg_wh, cfg, flipped,
+                                     ctx_xy, coarse_ctx)
         return pred[0], flipped
 
     sim2 = _similarity_map(fs2, ft2, q_in[None], sc_wh, cfg, flipped)
@@ -140,6 +149,11 @@ def predict_with_zoom(model, sample, cfg, cache=None):
         sim1_crop = _sample_stage1_into_crop(sim1, tbox, trg_wh, sim2.shape[1:], size)
         sim2 = (1.0 - w1) * sim2 + w1 * sim1_crop
 
-    pred2 = locate(sim2, size, cfg["matcher"], cfg["soft_window"], cfg["soft_temperature"])
+    # The rerank sees the stage-1 context matches in crop coordinates (only when a weight is > 0).
+    ctx_crop = ctx_trg_crop = None
+    if float(cfg.get("pair_consistency_weight", 0.0)) > 0.0:
+        ctx_crop = np.asarray(ctx_xy, dtype=np.float32).reshape(-1, 2) - np.array(sbox[:2], dtype=np.float32)
+        ctx_trg_crop = np.asarray(coarse_ctx, dtype=np.float32).reshape(-1, 2) - np.array(tbox[:2], dtype=np.float32)
+    pred2 = rerank_candidates(sim2, fs2, ft2, q_in[None], sc_wh, tc_wh, cfg, flipped, ctx_crop, ctx_trg_crop)
     pred_xy = to_original(pred2.cpu(), tc_wh, size).numpy()[0]
     return pred_xy + np.array(tbox[:2], dtype=np.float32), flipped

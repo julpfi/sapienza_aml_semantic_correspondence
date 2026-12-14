@@ -28,10 +28,13 @@ CLI examples:
 from __future__ import annotations
 
 import argparse
+import csv
 import gc
 import json
 import re
 import time
+import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -48,6 +51,7 @@ from part2.metric import (
     load_example,
     load_mask,
     mask_centroid,
+    masked_gray_crop,
     save_prediction,
 )
 
@@ -125,6 +129,178 @@ def _score_candidates_robust(
         sc = evaluator.score_edit_candidates(S, Sp, MS, T, cand_imgs, m, cache_key=cache_key)
         accum += np.asarray(sc, dtype=np.float64)
     return (accum / float(len(masks))).tolist()
+
+
+# ---------------------------------------------------------------------------
+# Strategy 5 wiring: seeds, reranker v2, router, magnitude calibration
+# (docs/visual-edit-transfer-strategies.md §5, §6.3, §6.6, §6.7; docs/PLAN.md T4)
+# ---------------------------------------------------------------------------
+
+CANDIDATE_CSV_FIELDS = (
+    "id", "candidate", "chosen", "kind", "e_clip", "hf", "hf_ref", "hf_excess", "d_color", "score",
+    "clip_ratio", "clip_cos",
+)
+# Magnitude calibration (strategies doc §6.6): extra latent_diff pass when the best candidate is a weak but
+# well-aligned edit, i.e. ||dT|| / ||dS|| < CALIB_MAX_RATIO and cos(dS, dT) > CALIB_MIN_COS.
+CALIB_MAX_RATIO = 0.9
+CALIB_MIN_COS = 0.3
+CALIB_MAX_GAIN = 2.0
+CALIB_OVERSHOOT = 1.1
+
+
+def example_seed(seed: int, k: int, ex_id: str) -> int:
+    """Seed of candidate k of one example, from its id rather than its list position (P-W2).
+
+    The position changed with --num-shards / --only-ids / --limit, so the same example got different noise.
+    """
+    return int(seed) + 1000 * int(k) + zlib.crc32(str(ex_id).encode("utf-8")) % 1000
+
+
+@dataclass(frozen=True)
+class RerankConfig:
+    """Reranker v2 (strategies doc §6.3). v1, or both lambdas 0, ranks by the CLIP E alone (the old score)."""
+    version: str = "v2"
+    lambda_hf: float = 0.05
+    lambda_color: float = 0.02
+    hf_tau: float = 0.05
+
+
+def _rgb_u8(img: Image.Image) -> np.ndarray:
+    return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def _clean_ms(MS: np.ndarray) -> np.ndarray:
+    """clean_source_mask(MS) (raw MS if cleaning empties it): part2.analysis does not clean masks itself."""
+    ms = clean_source_mask(MS)
+    return ms if ms.any() else np.asarray(MS, dtype=bool)
+
+
+def rerank_scores(
+    evaluator: Part2Evaluator,
+    S: Image.Image,
+    Sp: Image.Image,
+    MS: np.ndarray,
+    T: Image.Image,
+    cand_imgs: Sequence[Image.Image],
+    mt_pred: np.ndarray,
+    cache_key: Optional[str] = None,
+    robust: bool = True,
+    rerank: Optional[RerankConfig] = None,
+) -> Tuple[List[float], List[Dict[str, float]]]:
+    """Ranking score per candidate and its terms (for candidates.csv).
+
+    score = E_clip - lambda_hf * max(0, HF(cand, MT) - HF(S', MS) - tau) - lambda_color * D_color(cand)
+    E_clip is _score_candidates_robust; a term whose lambda is 0 is not computed, so v1 / zero lambdas
+    return E_clip unchanged.
+    """
+    rerank = rerank or RerankConfig()
+    e_clip = _score_candidates_robust(evaluator, S, Sp, MS, T, cand_imgs, mt_pred, cache_key=cache_key, robust=robust)
+    terms: List[Dict[str, float]] = [{"e_clip": float(e), "score": float(e)} for e in e_clip]
+    use_hf = rerank.version == "v2" and rerank.lambda_hf > 0
+    use_color = rerank.version == "v2" and rerank.lambda_color > 0
+    if not (use_hf or use_color):
+        return list(e_clip), terms
+
+    from part2 import analysis
+
+    ms = _clean_ms(MS)
+    mt = np.asarray(mt_pred, dtype=bool)
+    S_u8, Sp_u8, T_u8 = _rgb_u8(S), _rgb_u8(Sp), _rgb_u8(T)
+    hf_ref = float(analysis.hf_energy(Sp_u8, ms)) if use_hf else 0.0
+    scores: List[float] = []
+    for img, t in zip(cand_imgs, terms):
+        cand_u8 = _rgb_u8(img)
+        score = t["e_clip"]
+        if use_hf:
+            hf = float(analysis.hf_energy(cand_u8, mt))
+            excess = max(0.0, hf - hf_ref - rerank.hf_tau)
+            t.update(hf=hf, hf_ref=hf_ref, hf_excess=excess)
+            score -= rerank.lambda_hf * excess
+        if use_color:
+            t["d_color"] = float(analysis.d_color(cand_u8, T_u8, mt, S_u8, Sp_u8, ms))
+            score -= rerank.lambda_color * t["d_color"]
+        t["score"] = score
+        scores.append(score)
+    return scores, terms
+
+
+def clip_delta_stats(
+    evaluator: Part2Evaluator,
+    S: Image.Image,
+    Sp: Image.Image,
+    MS: np.ndarray,
+    T: Image.Image,
+    cand: Image.Image,
+    mt_pred: np.ndarray,
+    cache_key: Optional[str] = None,
+) -> Tuple[float, float]:
+    """(||dT|| / ||dS||, cos(dS, dT)) of one candidate on mt_pred: the two factors of the metric's E."""
+    delta_s = np.asarray(evaluator.source_delta(S, Sp, MS, cache_key=cache_key), dtype=np.float64)
+    emb = evaluator.clip_embed_batch(
+        [masked_gray_crop(T, mt_pred, pad=evaluator.crop_pad), masked_gray_crop(cand, mt_pred, pad=evaluator.crop_pad)]
+    )
+    delta_t = np.asarray(emb[1] - emb[0], dtype=np.float64)
+    ns, nt = float(np.linalg.norm(delta_s)), float(np.linalg.norm(delta_t))
+    if ns <= 1e-8 or nt <= 1e-8:
+        return nt / max(ns, 1e-8), 0.0
+    return nt / ns, float(np.dot(delta_s, delta_t) / (ns * nt))
+
+
+def should_calibrate(ratio: float, cos: float) -> bool:
+    return ratio < CALIB_MAX_RATIO and cos > CALIB_MIN_COS
+
+
+def calibrated_scale(scale: float, ratio: float) -> float:
+    """scale * min(2, 1.1 * ||dS|| / ||dT||): aim slightly past the demonstrated magnitude, at most double."""
+    return float(scale) * min(CALIB_MAX_GAIN, CALIB_OVERSHOOT / max(float(ratio), 1e-6))
+
+
+def route_example(
+    evaluator: Optional[Part2Evaluator],
+    S: Image.Image,
+    Sp: Image.Image,
+    MS: np.ndarray,
+    cache_key: Optional[str] = None,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """(profile dict, route dict) of one demonstration from part2.analysis (strategies doc §5, §6.1).
+
+    ||dS|| (CLIP B/32) is passed when the evaluator can load CLIP; otherwise dS_norm=None (e.g. offline
+    without the CLIP weights in the cache) and the profile relies on its pixel statistics.
+    """
+    from part2 import analysis
+
+    ds_norm: Optional[float] = None
+    if evaluator is not None:
+        try:
+            ds_norm = float(np.linalg.norm(evaluator.source_delta(S, Sp, MS, cache_key=cache_key)))
+        except OSError as exc:
+            print(f"[edit/router] CLIP unavailable ({exc.__class__.__name__}); routing {cache_key} with dS_norm=None.")
+    removal = float(is_pixel_removal_candidate(S, Sp, MS))
+    profile = analysis.edit_profile(
+        _rgb_u8(S), _rgb_u8(Sp), _clean_ms(MS), dS_norm=ds_norm, removal_score=removal
+    )
+    return _jsonable(profile.to_dict()), _jsonable(analysis.route(profile))
+
+
+def _jsonable(obj):
+    """Plain Python copy of obj (numpy arrays / scalars become lists / floats) for json and csv."""
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return obj
+
+
+def write_candidates_csv(path: Path, rows: Sequence[Dict[str, object]]) -> None:
+    with Path(path).open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(CANDIDATE_CSV_FIELDS), extrasaction="ignore", restval="")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: (round(v, 6) if isinstance(v, float) else v) for k, v in row.items()})
 
 
 # ---------------------------------------------------------------------------
@@ -2386,7 +2562,10 @@ class _QwenImageEditEditor:
         MT_pred: np.ndarray,
         mode: str,
         source_desc: str = "",
+        router_hint: str = "",
     ) -> Tuple[List[Image.Image], str, Optional[Tuple[int, int, int, int]]]:
+        """router_hint: edit-type instruction from part2.analysis.route(), appended to the pure visual 3-image
+        prompt when there is no VLM description (1img modes still need a description and fall back to 3img)."""
         S_rgb = S.convert("RGB")
         Sp_rgb = Sp.convert("RGB")
         T_rgb = T.convert("RGB")
@@ -2408,6 +2587,9 @@ class _QwenImageEditEditor:
         # Multi-image [Picture 1 = S, Picture 2 = S', Picture 3 = T]
         desc_to_use = "" if mode == "3img_vis" else source_desc
         prompt = cls.build_3img_prompt(desc_to_use)
+        hint = str(router_hint or "").strip()
+        if hint and mode != "3img_vis" and not str(desc_to_use or "").strip():
+            prompt = f"{cls.PURE_VISUAL_3IMG_PROMPT} {hint}"
         if use_crop and crop_s is not None and crop_t is not None:
             return [S_rgb.crop(crop_s), Sp_rgb.crop(crop_s), T_rgb.crop(crop_t)], prompt, crop_t
         return [S_rgb, Sp_rgb, T_rgb], prompt, None
@@ -2824,7 +3006,11 @@ def run_edit_pass(
     qwen_cfg: float = 4.0,
     ld_scales: Sequence[float] = (1.4, 1.8, 2.2),
     ld_strengths: Sequence[float] = (0.15, 0.3),
-    use_vlm: bool = True,
+    use_vlm: bool = False,
+    router: str = "on",
+    rerank: Optional[RerankConfig] = None,
+    calibrate: bool = True,
+    use_g5: bool = True,
     ip_scale: float = 0.70,
     edit_size: int = 512,
     num_steps: int = 32,
@@ -2855,6 +3041,15 @@ def run_edit_pass(
     # Outward-ring radius (default 2px: 100% alpha=1.0 inside mt_pred, smooth taper inside B_i's free 3px zone!)
     eff_dilate_px = int(mask_dilate_px) if mask_dilate_px is not None else 2
     eff_robust_rerank = bool(robust_rerank) if robust_rerank is not None else True
+    rerank = rerank or RerankConfig()
+    # The router only drives the two backends it has grids for; every other backend runs as before.
+    use_router = router == "on" and backend in ("qwen_image_edit", "latent_diff")
+    routes: Dict[str, Tuple[Dict[str, object], Dict[str, object]]] = {}
+
+    def _route(ex_id: str, ex: Dict[str, object]) -> Tuple[Dict[str, object], Dict[str, object]]:
+        if ex_id not in routes:
+            routes[ex_id] = route_example(evaluator, ex["S"], ex["Sp"], ex["MS"], cache_key=ex_id)
+        return routes[ex_id]
 
     needs_prompts = (
         (backend in ("flowedit", "ipadapter"))
@@ -3012,7 +3207,13 @@ def run_edit_pass(
                 if use_vlm
                 else ""
             )
-            for qm in qwen_modes:
+            ex_qwen_modes, hint = qwen_modes, ""
+            if use_router:
+                ex_route = _route(ex_id, ex_tmp)[1]
+                ex_qwen_modes = ex_route.get("qwen_modes") or qwen_modes
+                # The router's template names only the edit type (never T's content), so it is rule-safe.
+                hint = str(ex_route.get("prompt") or "")
+            for qm in ex_qwen_modes:
                 qm_str = str(qm)
                 pil_imgs, p_str, crop_t = _QwenImageEditEditor.prepare_mode_inputs(
                     S=ex_tmp["S"],
@@ -3022,13 +3223,14 @@ def run_edit_pass(
                     MT_pred=mt_tmp,
                     mode=qm_str,
                     source_desc=desc,
+                    router_hint=hint,
                 )
                 qwen_jobs.append((ex_id, qm_str, pil_imgs, p_str))
                 qwen_inputs_cache[(ex_id, qm_str)] = (pil_imgs, crop_t)
         if non_compliant:
             print(
                 f"[edit/qwen_image_edit] WARNING: {len(non_compliant)} cached prompts lack source_only=True "
-                f"(e.g. {non_compliant[:3]}). Re-run with --vlm-source-only or --no-vlm for Slide-13 compliance!",
+                f"(e.g. {non_compliant[:3]}). Re-run with --vlm --vlm-source-only, or without --vlm, for Slide-13 compliance!",
                 flush=True,
             )
         eff_qwen_steps = int(qwen_steps) if int(qwen_steps) > 0 else (8 if qwen_lightning else 20)
@@ -3042,13 +3244,18 @@ def run_edit_pass(
         )
         active_model_name = (
             f"{qwen_model} (size={editor.edit_size}, lightning={qwen_lightning}, "
-            f"steps={eff_qwen_steps}, modes={list(qwen_modes)}, vlm={bool(use_vlm and prompts)})"
+            f"steps={eff_qwen_steps}, modes={'router' if use_router else list(qwen_modes)}, "
+            f"vlm={bool(use_vlm and prompts)})"
         )
     elif backend == "latent_diff":
         from part2.latent_diff import LatentDiffEditor
 
         editor = LatentDiffEditor(model_id=flow_model, edit_size=edit_size, device=dev)
-        active_model_name = f"{flow_model} latent_diff (scales={list(ld_scales)}, strengths={list(ld_strengths)})"
+        active_model_name = (
+            f"{flow_model} latent_diff (router)"
+            if use_router
+            else f"{flow_model} latent_diff (scales={list(ld_scales)}, strengths={list(ld_strengths)})"
+        )
     elif backend == "ipadapter":
         editor = _IpAdapterInpaintEditor(
             edit_size=edit_size,
@@ -3075,6 +3282,7 @@ def run_edit_pass(
     t0 = time.time()
     n_run = 0
     rows = []
+    cand_rows: List[Dict[str, object]] = []
     for idx, (ex_id, ex_path) in enumerate(examples, 1):
         ex = load_example(ex_path)
         mt_pred, pred_xy = _load_loc_prediction(loc_root, ex_id)
@@ -3087,6 +3295,7 @@ def run_edit_pass(
         # Check source CLIP delta strength for anomaly guard
         delta_s = evaluator.source_delta(ex["S"], ex["Sp"], ex["MS"], cache_key=ex_id)
         ds_norm = float(np.linalg.norm(delta_s))
+        ex_profile, ex_route = _route(ex_id, ex) if use_router else (None, None)
 
         # Resume support: reuse already-generated image if present on disk
         existing_img_path = out_root / ex_id / "image.png"
@@ -3105,6 +3314,7 @@ def run_edit_pass(
 
             cand_names: List[str] = []
             cand_imgs: List[Image.Image] = []
+            ld_meta: Dict[str, Tuple[float, float, int]] = {}  # latent_diff name -> (scale, strength, k)
 
             if not is_anomaly and mt_pred.any():
                 if use_lab_candidate:
@@ -3127,7 +3337,7 @@ def run_edit_pass(
                             mode=str(mode),
                             num_steps=num_steps,
                             guidance_scale=vc_guidance,
-                            seed=seed + 1000 * k_idx + idx,
+                            seed=example_seed(seed, k_idx, ex_id),
                             mask_dilate_px=eff_dilate_px,
                         )
                         if raw_ed is None:
@@ -3159,7 +3369,7 @@ def run_edit_pass(
                                 mode=mode_str,
                                 num_steps=num_steps,
                                 guidance_scale=g_val,
-                                seed=seed + 1000 * fk_cand_idx + idx,
+                                seed=example_seed(seed, fk_cand_idx, ex_id),
                             )
                             fk_cand_idx += 1
                             if raw_ed is None:
@@ -3200,7 +3410,7 @@ def run_edit_pass(
                             mode=fmode,
                             num_steps=num_steps,
                             guidance_scale=ff_guidance,
-                            seed=seed + 1000 * k_idx + idx,
+                            seed=example_seed(seed, k_idx, ex_id),
                         )
                         if raw_ed is None:
                             continue
@@ -3214,8 +3424,9 @@ def run_edit_pass(
                     mt_frac = float(mt_pred.mean())
                     q_feather = 0.0 if mt_frac < 0.03 else feather_px
                     q_outward = 0 if mt_frac > 0.25 else eff_dilate_px
+                    ex_qwen_modes = (ex_route.get("qwen_modes") or qwen_modes) if ex_route else qwen_modes
 
-                    for k_idx, qmode in enumerate(qwen_modes):
+                    for k_idx, qmode in enumerate(ex_qwen_modes):
                         qm_str = str(qmode)
                         cached = qwen_inputs_cache.get((ex_id, qm_str))
                         if cached is None:
@@ -3228,7 +3439,7 @@ def run_edit_pass(
                             T=ex["T"],
                             crop_t=crop_t,
                             num_steps=eff_qwen_steps,
-                            seed=seed + 1000 * k_idx + idx,
+                            seed=example_seed(seed, k_idx, ex_id),
                         )
                         if raw_ed is None:
                             continue
@@ -3243,20 +3454,47 @@ def run_edit_pass(
                     ld_feather = 0.0 if mt_frac < 0.03 else feather_px
                     ld_outward = 0 if mt_frac > 0.25 else eff_dilate_px
                     ld_state = editor.prepare(ex["S"], ex["Sp"], ex["MS"], ex["T"], mt_pred)
-                    ld_pairs = [(sc, st) for sc in ld_scales for st in ld_strengths] if ld_state is not None else []
+                    # Router: per-edit-type grid (an empty router list falls back to the CLI grid).
+                    ex_scales = (ex_route.get("ld_scales") or ld_scales) if ex_route else ld_scales
+                    ex_strengths = (ex_route.get("ld_strengths") or ld_strengths) if ex_route else ld_strengths
+                    ld_pairs = [(sc, st) for sc in ex_scales for st in ex_strengths] if ld_state is not None else []
                     for k_idx, (ld_scale, ld_strength) in enumerate(ld_pairs):
                         raw_ed = editor.render(
                             ld_state,
                             scale=float(ld_scale),
                             strength=float(ld_strength),
                             num_steps=num_steps,
-                            seed=seed + 1000 * k_idx + idx,
+                            seed=example_seed(seed, k_idx, ex_id),
                         )
                         comp_ed = composite_with_background(
                             raw_ed, ex["T"], mt_pred, feather_px=ld_feather, outward_px=ld_outward
                         )
-                        cand_names.append(f"ld_x{float(ld_scale):.1f}_r{float(ld_strength):.2f}")
+                        ld_name = f"ld_x{float(ld_scale):.1f}_r{float(ld_strength):.2f}"
+                        cand_names.append(ld_name)
                         cand_imgs.append(comp_ed)
+                        ld_meta[ld_name] = (float(ld_scale), float(ld_strength), k_idx)
+                    if ld_state is not None and use_g5 and ex_route and ex_route.get("g5"):
+                        from part2 import analysis
+
+                        # G5 (strategies doc §6.2): graph-spectral colour transfer as the pasted initialisation
+                        g5_init = analysis.graph_color_transfer(
+                            _rgb_u8(ex["T"]), np.asarray(mt_pred, dtype=bool), _rgb_u8(ex["S"]),
+                            _rgb_u8(ex["Sp"]), _clean_ms(ex["MS"]),
+                        )
+                        for j, ld_strength in enumerate(ex_strengths):
+                            raw_ed = editor.render(
+                                ld_state,
+                                strength=float(ld_strength),
+                                num_steps=num_steps,
+                                seed=example_seed(seed, len(ld_pairs) + j, ex_id),
+                                init_image=g5_init,
+                            )
+                            cand_names.append(f"ld_g5_s{float(ld_strength):.2f}")
+                            cand_imgs.append(
+                                composite_with_background(
+                                    raw_ed, ex["T"], mt_pred, feather_px=ld_feather, outward_px=ld_outward
+                                )
+                            )
                 else:
                     for k_idx, tmax in enumerate(t_max_list):
                         if backend == "ipadapter":
@@ -3271,7 +3509,7 @@ def run_edit_pass(
                                 edit_type=edit_type,
                                 num_steps=num_steps,
                                 t_max=float(tmax),
-                                seed=seed + 1000 * k_idx + idx,
+                                seed=example_seed(seed, k_idx, ex_id),
                             )
                             tag = f"ipadapter_s{tmax:.2f}"
                         else:
@@ -3282,7 +3520,7 @@ def run_edit_pass(
                                 edit_prompt=edit_prompt,
                                 num_steps=num_steps,
                                 t_max=float(tmax),
-                                seed=seed + 1000 * k_idx + idx,
+                                seed=example_seed(seed, k_idx, ex_id),
                             )
                             tag = f"flowedit_t{tmax:.2f}"
                         comp_ed = composite_with_background(
@@ -3291,9 +3529,9 @@ def run_edit_pass(
                         cand_names.append(tag)
                         cand_imgs.append(comp_ed)
 
-            # Best-of-K CLIP-delta reranking (with optional mask-jitter robustness)
+            # Best-of-K reranking: CLIP delta (with optional mask-jitter robustness), v2 penalties
             if cand_imgs:
-                cand_scores = _score_candidates_robust(
+                cand_scores, cand_terms = rerank_scores(
                     evaluator,
                     ex["S"],
                     ex["Sp"],
@@ -3303,9 +3541,23 @@ def run_edit_pass(
                     mt_pred,
                     cache_key=ex_id,
                     robust=eff_robust_rerank,
+                    rerank=rerank,
                 )
                 best_i = int(np.argmax(cand_scores))
-                best_pred_e = float(cand_scores[best_i])
+                if calibrate and cand_names[best_i] in ld_meta:
+                    best_i = _calibrate_latent_diff(
+                        editor, ld_state, ld_meta[cand_names[best_i]], evaluator, ex, ex_id, mt_pred,
+                        cand_names, cand_imgs, cand_scores, cand_terms, best_i,
+                        num_steps=num_steps, seed=seed, feather_px=ld_feather, outward_px=ld_outward,
+                        robust=eff_robust_rerank, rerank=rerank,
+                    )
+                # The identity threshold stays on the CLIP E of the chosen candidate (score = E under v1).
+                best_pred_e = float(cand_terms[best_i]["e_clip"])
+                for name, terms in zip(cand_names, cand_terms):
+                    cand_rows.append(
+                        {"id": ex_id, "candidate": name, "chosen": int(name == cand_names[best_i]),
+                         "kind": (ex_route or {}).get("kind", ""), **terms}
+                    )
                 if best_pred_e >= min_clip_score:
                     chosen_name = cand_names[best_i]
                     best_img = cand_imgs[best_i]
@@ -3328,6 +3580,9 @@ def run_edit_pass(
             "ds_norm": round(ds_norm, 4),
             "in_diff": round(float(stats["in_diff"]), 2),
         }
+        if ex_route is not None:
+            row["profile"] = ex_profile
+            row["route"] = ex_route
         if "MT" in ex:
             gt_res = evaluator.score_example(ex, pred_xy, best_img, pred_mask=mt_pred)
             row.update(
@@ -3355,6 +3610,11 @@ def run_edit_pass(
         "model": active_model_name,
         "mask_dilate_px": eff_dilate_px,
         "robust_rerank": eff_robust_rerank,
+        "router": "on" if use_router else "off",
+        "rerank": vars(rerank),
+        "calibrate": bool(calibrate and backend == "latent_diff"),
+        "g5": bool(use_g5 and use_router and backend == "latent_diff"),
+        "vlm_prompts": bool(prompts),  # True also for flowedit / ipadapter / flux_kontext instruct (always VLM)
         "shard": f"{shard_idx}/{num_shards}",
         "n_examples": len(rows),
         "elapsed_s": round(time.time() - t0, 2),
@@ -3372,11 +3632,56 @@ def run_edit_pass(
         print("\n=== Full Part 2 Evaluation Summary ===", flush=True)
         print(json.dumps(summary, indent=2), flush=True)
 
-    metrics_name = f"edit_{split}_metrics_shard{shard_idx}.json" if num_shards > 1 else f"edit_{split}_metrics.json"
-    (out_root / metrics_name).write_text(
+    shard_tag = f"_shard{shard_idx}" if num_shards > 1 else ""
+    (out_root / f"edit_{split}_metrics{shard_tag}.json").write_text(
         json.dumps({"summary": summary, "per_example": rows}, indent=2)
     )
+    write_candidates_csv(out_root / f"candidates_{split}{shard_tag}.csv", cand_rows)
     return summary
+
+
+def _calibrate_latent_diff(
+    editor,
+    ld_state,
+    best_meta: Tuple[float, float, int],
+    evaluator: Part2Evaluator,
+    ex: Dict[str, object],
+    ex_id: str,
+    mt_pred: np.ndarray,
+    cand_names: List[str],
+    cand_imgs: List[Image.Image],
+    cand_scores: List[float],
+    cand_terms: List[Dict[str, float]],
+    best_i: int,
+    num_steps: int,
+    seed: int,
+    feather_px: float,
+    outward_px: int,
+    robust: bool,
+    rerank: RerankConfig,
+) -> int:
+    """Magnitude calibration (strategies doc §6.6): one extra latent_diff pass for a weak, well-aligned best.
+
+    If the best candidate has ||dT|| / ||dS|| < 0.9 and cos > 0.3, re-render it at
+    scale * min(2, 1.1 * ||dS|| / ||dT||), same strength and seed. The new candidate is appended to the
+    lists (so candidates.csv logs it) and wins only with a strictly higher score. Returns the best index.
+    """
+    ratio, cos = clip_delta_stats(evaluator, ex["S"], ex["Sp"], ex["MS"], ex["T"], cand_imgs[best_i], mt_pred, cache_key=ex_id)
+    cand_terms[best_i].update(clip_ratio=ratio, clip_cos=cos)
+    if not should_calibrate(ratio, cos):
+        return best_i
+    scale, strength, k = best_meta
+    new_scale = calibrated_scale(scale, ratio)
+    raw_ed = editor.render(ld_state, scale=new_scale, strength=strength, num_steps=num_steps, seed=example_seed(seed, k, ex_id))
+    comp_ed = composite_with_background(raw_ed, ex["T"], mt_pred, feather_px=feather_px, outward_px=outward_px)
+    scores, terms = rerank_scores(
+        evaluator, ex["S"], ex["Sp"], ex["MS"], ex["T"], [comp_ed], mt_pred, cache_key=ex_id, robust=robust, rerank=rerank
+    )
+    cand_names.append(f"ld_cal_x{new_scale:.2f}_r{strength:.2f}")
+    cand_imgs.append(comp_ed)
+    cand_scores.append(scores[0])
+    cand_terms.append(terms[0])
+    return len(cand_scores) - 1 if scores[0] > cand_scores[best_i] else best_i
 
 
 def run_ensemble_pass(
@@ -3389,6 +3694,7 @@ def run_ensemble_pass(
     feather_px: float = 1.5,
     outward_px: int = 2,
     robust_rerank: bool = True,
+    rerank: Optional[RerankConfig] = None,
     limit: int = 0,
     only_ids: Optional[Sequence[str]] = None,
     device: Optional[str] = None,
@@ -3414,7 +3720,9 @@ def run_ensemble_pass(
     evaluator = Part2Evaluator(device=dev)
     t0 = time.time()
     rows = []
+    cand_rows: List[Dict[str, object]] = []
     win_counts: Dict[str, int] = {}
+    rerank = rerank or RerankConfig()
 
     for idx, (ex_id, ex_path) in enumerate(examples, 1):
         ex = load_example(ex_path)
@@ -3437,12 +3745,16 @@ def run_ensemble_pass(
                 cand_imgs.append(im)
 
         if cand_imgs and mt_pred.any():
-            scores = _score_candidates_robust(
+            scores, terms = rerank_scores(
                 evaluator, ex["S"], ex["Sp"], ex["MS"], ex["T"], cand_imgs, mt_pred,
-                cache_key=ex_id, robust=robust_rerank,
+                cache_key=ex_id, robust=robust_rerank, rerank=rerank,
             )
             best_i = int(np.argmax(scores))
-            best_pred_e = float(scores[best_i])
+            best_pred_e = float(terms[best_i]["e_clip"])
+            cand_rows.extend(
+                {"id": ex_id, "candidate": name, "chosen": int(i == best_i), **t}
+                for i, (name, t) in enumerate(zip(cand_names, terms))
+            )
             if best_pred_e >= min_clip_score:
                 chosen_name = cand_names[best_i]
                 best_img = cand_imgs[best_i]
@@ -3479,6 +3791,7 @@ def run_ensemble_pass(
         "split": split,
         "stage": "ensemble",
         "sources": [str(p) for p in ens_roots],
+        "rerank": vars(rerank),
         "win_counts": win_counts,
         "n_examples": len(rows),
         "elapsed_s": round(time.time() - t0, 2),
@@ -3502,6 +3815,7 @@ def run_ensemble_pass(
     (out_root / f"edit_{split}_metrics.json").write_text(
         json.dumps({"summary": summary, "per_example": rows}, indent=2)
     )
+    write_candidates_csv(out_root / f"candidates_{split}.csv", cand_rows)
     return summary
 
 
@@ -3512,7 +3826,12 @@ def _default_data_dir() -> str:
 
 
 def main(argv: Optional[Sequence[str]] = None):
-    parser = argparse.ArgumentParser(description="Part 2 Stage 3: VLM + Masked FlowEdit + CLIP Reranking.")
+    parser = argparse.ArgumentParser(
+        description="Part 2 Stage 3: edit backends + reranking.",
+        epilog="--router off --rerank v1 --calibrate off --no-g5 --vlm restores the old selection logic and "
+               "command line, not bit-identical old outputs: per-example seeds (now from the example id) and "
+               "the latent_diff mean_dz normaliser (now over the hard source mask) changed.",
+    )
     parser.add_argument("--stage", choices=["all", "prompts", "edit", "ensemble"], default="all")
     parser.add_argument("--split", choices=["train", "test"], default="train")
     parser.add_argument("--data-dir", default=None)
@@ -3528,7 +3847,30 @@ def main(argv: Optional[Sequence[str]] = None):
     )
     parser.add_argument("--vlm-model", default=DEFAULT_VLM_MODEL)
     parser.add_argument("--vlm-source-only", action="store_true", help="Restrict VLM to (S, Sp, MS) only (never shows T; 100%% Slide-13 compliant)")
-    parser.add_argument("--no-vlm", action="store_true", help="Skip VLM pass for flux_fill_redux (pure SigLIP Redux visual + pixel removal)")
+    parser.add_argument(
+        "--vlm", action="store_true",
+        help="Opt in to Qwen2.5-VL source-only prompts for flux_fill_redux / qwen_image_edit (default: off; "
+             "flowedit, ipadapter and flux_kontext instruct always need them)",
+    )
+    parser.add_argument("--no-vlm", action="store_true", help="Accepted for old command lines; no effect (no VLM is the default)")
+    parser.add_argument(
+        "--router", choices=["on", "off"], default="on",
+        help="Edit-type router for qwen_image_edit / latent_diff: per-example LD grid, Qwen modes and prompt "
+             "template (part2/analysis.py). off = the CLI grids for every example (see the note at the end on "
+             "restoring the old run)",
+    )
+    parser.add_argument(
+        "--rerank", choices=["v1", "v2"], default="v2",
+        help="v1 = CLIP E only; v2 = CLIP E - lambda_hf * HF excess - lambda_color * D_color (every term in candidates_<split>.csv)",
+    )
+    parser.add_argument("--rerank-lambda-hf", type=float, default=0.05, help="Reranker v2 weight of the high-frequency excess over S'")
+    parser.add_argument("--rerank-lambda-color", type=float, default=0.02, help="Reranker v2 weight of the colour distance D_color")
+    parser.add_argument("--rerank-hf-tau", type=float, default=0.05, help="Reranker v2 tolerated HF excess before the penalty")
+    parser.add_argument(
+        "--calibrate", choices=["on", "off"], default="on",
+        help="latent_diff magnitude calibration: one extra pass when the best candidate has ||dT||/||dS|| < 0.9 and cos > 0.3",
+    )
+    parser.add_argument("--no-g5", action="store_true", help="latent_diff: skip the G5 graph colour-transfer candidates (ld_g5_s*)")
     parser.add_argument("--flow-model", default=DEFAULT_FLOW_MODEL, help="SD3.5 or FLUX.1-dev HF model id")
     parser.add_argument("--visualcloze-model", default=DEFAULT_VISUALCLOZE_MODEL, help="VisualCloze HF model id (384 or 512)")
     parser.add_argument("--vc-resolution", type=int, default=384, help="VisualCloze/Kontext grid cell resolution (384 or 512)")
@@ -3580,9 +3922,18 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--num-shards", type=int, default=1, help="Total number of shards for multi-GPU runs")
     parser.add_argument("--resume", action="store_true", help="Skip examples whose image.png already exists in out-dir")
     parser.add_argument("--device", default=None, help="Optional explicit torch device (e.g. cuda:0, cuda:1)")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seed", type=int, default=42,
+        help="Base seed; candidate k of an example uses seed + 1000 k + crc32(id) %% 1000 (independent of sharding)",
+    )
     parser.add_argument("--limit", type=int, default=0, help="Limit examples for quick smoke test")
     args = parser.parse_args(argv)
+    rerank = RerankConfig(
+        version=args.rerank,
+        lambda_hf=args.rerank_lambda_hf,
+        lambda_color=args.rerank_lambda_color,
+        hf_tau=args.rerank_hf_tau,
+    )
 
     data_dir = args.data_dir or _default_data_dir()
     prompts_path = Path(args.prompts_json) if args.prompts_json else (Path(args.out_dir) / f"edit_prompts_{args.split}.json")
@@ -3598,16 +3949,18 @@ def main(argv: Optional[Sequence[str]] = None):
             feather_px=args.feather_px,
             outward_px=2 if args.mask_dilate_px is None else int(args.mask_dilate_px),
             robust_rerank=not args.no_robust_rerank,
+            rerank=rerank,
             limit=args.limit,
             only_ids=active_ids,
         )
         return
 
-    run_prompts_needed = (
-        (args.backend in ("flowedit", "ipadapter"))
-        or (args.backend == "flux_kontext" and ("instruct" in args.fk_modes))
-        or (args.backend in ("flux_fill_redux", "qwen_image_edit") and not args.no_vlm)
+    needs_text = args.backend in ("flowedit", "ipadapter") or (
+        args.backend == "flux_kontext" and "instruct" in args.fk_modes
     )
+    run_prompts_needed = needs_text or (args.backend in ("flux_fill_redux", "qwen_image_edit") and args.vlm)
+    if needs_text and not args.vlm and args.stage in ("all", "prompts"):
+        print(f"[edit] --backend {args.backend} needs VLM text prompts: running the VLM as with --vlm.", flush=True)
     if args.stage in ("all", "prompts") and run_prompts_needed:
         run_prompt_pass(
             data_dir=data_dir,
@@ -3653,7 +4006,11 @@ def main(argv: Optional[Sequence[str]] = None):
             qwen_cfg=args.qwen_cfg,
             ld_scales=args.ld_scales,
             ld_strengths=args.ld_strengths,
-            use_vlm=not args.no_vlm,
+            use_vlm=args.vlm,
+            router=args.router,
+            rerank=rerank,
+            calibrate=args.calibrate == "on",
+            use_g5=not args.no_g5,
             ip_scale=args.ip_scale,
             edit_size=args.edit_size,
             num_steps=args.num_steps,

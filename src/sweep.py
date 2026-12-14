@@ -18,6 +18,10 @@ from src.metrics import PCKMeter
 from src.models.matching import choose_source, predict_from_features
 
 MATCHING_KEYS = ("flip_test", "soft_window", "soft_temperature")
+# Optional sweep axes: `sweep_<name>` unset (None) means only the current value. The last two act in the
+# zoom path (predict_with_zoom passes the pair context); without object_zoom only the cycle check applies.
+OPTIONAL_KEYS = {"csls_weight": 0.0, "graph_smooth_t": 0.0, "pair_consistency_weight": 0.0,
+                 "cycle_check_weight": 0.0}
 
 
 def _active_model_id(cfg):
@@ -31,8 +35,10 @@ def sweep_grid(cfg):
     base_model = _active_model_id(cfg)
     features = [(m, s) for m in (cfg["sweep_model_id"] or [base_model])
                 for s in (cfg["sweep_image_size"] or [cfg["image_size"]])]
+    keys = (*MATCHING_KEYS, *OPTIONAL_KEYS)
     values = [cfg[f"sweep_{k}"] or [cfg[k]] for k in MATCHING_KEYS]
-    matching = [dict(zip(MATCHING_KEYS, combo)) for combo in itertools.product(*values)]
+    values += [cfg.get(f"sweep_{k}") or [cfg.get(k, default)] for k, default in OPTIONAL_KEYS.items()]
+    matching = [dict(zip(keys, combo)) for combo in itertools.product(*values)]
     return features, matching
 
 
@@ -126,7 +132,8 @@ def run_sweep(cfg, model, device, cache=None, verbose=True):
                          key: round(summary[key], 2), "ci95": round(summary[f"{key}_ci95"], 2),
                          **{k: round(v, 2) for k, v in summary.items()
                             if k.endswith("_pct") or k.startswith(f"{key}/")},
-                         "is_current": same_features and all(setting[k] == cfg[k] for k in MATCHING_KEYS)})
+                         "is_current": same_features and all(setting[k] == cfg[k] for k in MATCHING_KEYS)
+                         and all(setting[k] == cfg.get(k, d) for k, d in OPTIONAL_KEYS.items())})
         if sweep_model is not model:
             del sweep_model
     return pd.DataFrame(rows).sort_values(key, ascending=False).reset_index(drop=True)
@@ -136,7 +143,7 @@ def describe(table, cfg):
     """Short text: the best setting vs the current one (a suggestion, BASE is not changed)."""
     key = f"pck@{cfg['pck_alpha']}"
     best, current = table.iloc[0], table[table["is_current"]]
-    cols = ["model_id", "image_size", *MATCHING_KEYS]
+    cols = ["model_id", "image_size", *MATCHING_KEYS, *[k for k in OPTIONAL_KEYS if table[k].nunique() > 1]]
     lines = ["Sweep (validation, best first):", table.head(8)[cols + [key, "ci95"]].to_string(index=False)]
     if len(current):
         gain = best[key] - current.iloc[0][key]

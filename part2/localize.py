@@ -20,6 +20,7 @@ import argparse
 import json
 import math
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -268,6 +269,35 @@ def sample_sam_prompts(
 # DINOv2-Large dense feature extractor (supports frozen HF or Part 1 LoRA)
 # ---------------------------------------------------------------------------
 
+def parse_part1_run(value: Optional[str]) -> Optional[str]:
+    """Part 1 run id from the CLI, or None for "", "none" or "None" (P-W1: "none" used to load a run named none)."""
+    if value is None:
+        return None
+    value = str(value).strip()
+    return None if value.lower() in ("", "none") else value
+
+
+def part1_run_config(cfg: Dict[str, object], run_dir: Path, image_size: int) -> Dict[str, object]:
+    """Model config of a saved Part 1 run, built like src/utils/run.py load_run_config: {**BASE, **V3_OFF, **saved}.
+
+    Starting from get_config() would leak the active preset's new switches (e.g. sd_antialias_pool) into an
+    old run that never saved them and silently change its features. A run without config.json gets
+    {**BASE, **V3_OFF} (what get_config() gave before ACTIVE_PRESET existed). Paths and runtime stay those
+    of cfg (this machine).
+    """
+    from src.config import BASE, V3_OFF
+
+    run_cfg_path = Path(run_dir) / "config.json"
+    saved = json.loads(run_cfg_path.read_text()) if run_cfg_path.is_file() else {}
+    run_cfg = {**deepcopy(BASE), **V3_OFF, **saved}
+    # Keep current environment paths (Colab/local) even if config.json came from another machine
+    for k in ("data_dir", "output_dir", "weights_dir", "data_dir_part2", "features_dir", "splits_dir", "runtime"):
+        if k in cfg:
+            run_cfg[k] = cfg[k]
+    run_cfg["image_size"] = int(image_size)
+    return run_cfg
+
+
 class _DinoFeatureExtractor:
     def __init__(
         self,
@@ -295,15 +325,7 @@ class _DinoFeatureExtractor:
 
             cfg = get_config()
             run_dir = Path(cfg["output_dir"]) / part1_run
-            run_cfg = dict(cfg)
-            run_cfg_path = run_dir / "config.json"
-            if run_cfg_path.is_file():
-                run_cfg.update(json.loads(run_cfg_path.read_text()))
-            # Keep current environment paths (Colab/local) even if config.json came from another machine
-            for k in ("data_dir", "output_dir", "weights_dir", "data_dir_part2"):
-                if k in cfg:
-                    run_cfg[k] = cfg[k]
-            run_cfg["image_size"] = self.image_size
+            run_cfg = part1_run_config(cfg, run_dir, self.image_size)
 
             self.part1_model = build_model(run_cfg, device=device).eval()
             ckpt_file = checkpoint_path(run_dir, "best.pt")
@@ -505,6 +527,7 @@ class Part2Localizer:
     ):
         import torch
 
+        part1_run = parse_part1_run(part1_run)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.temperature = float(temperature)
         self.prob_threshold = float(prob_threshold)
@@ -760,7 +783,10 @@ def main(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--out-dir", default=None, help="Directory to write predictions/<id>/{mask.png,point.json,image.png}")
     parser.add_argument("--dino-model", default=DEFAULT_DINO_MODEL)
     parser.add_argument("--sam-model", default=DEFAULT_SAM_MODEL, help="HF SAM2/SAM model id, or 'none' for DINOv2-only")
-    parser.add_argument("--part1-run", default=None, help="Optional Part 1 run_id (e.g. 20261123-115040_train) to use its LoRA backbone")
+    parser.add_argument(
+        "--part1-run", type=parse_part1_run, default=None,
+        help="Optional Part 1 run_id (e.g. 20261123-115040_train) to use its LoRA backbone; 'none' or '' = frozen DINOv2 only",
+    )
     parser.add_argument("--fuse-frozen", action="store_true", help="Fuse Part 1 LoRA + frozen DINOv2-Large probability maps before SAM 2.1")
     parser.add_argument("--frozen-weight", type=float, default=0.35, help="Weight on frozen DINOv2 prob map when --fuse-frozen is set (default: 0.35)")
     parser.add_argument("--image-size", type=int, default=644)

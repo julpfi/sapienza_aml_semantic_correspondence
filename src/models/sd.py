@@ -3,7 +3,11 @@
 The image goes through the VAE encoder; the latent gets noise of ONE fixed step (sd_timestep, DIFT: 261)
 from one fixed noise tensor, and the UNet runs once with the empty-prompt embedding. The feature map is
 the output of decoder block `unet.up_blocks[sd_up_block]` (DIFT: 1), read with a forward hook; the rest
-of the UNet is skipped. No denoising loop, nothing trained.
+of the UNet is skipped. With `sd_up_blocks` (SD+DINO) several blocks are read: each is resized to the grid and
+L2-normalised, then concatenated. With n_samples > 1 the raw features of several fixed noises are averaged
+(DIFT ensemble); noise k comes from seed + k, so sample 0 is the single-sample noise. No denoising loop,
+nothing trained. With sd_antialias_pool, a block map larger than the grid is downsampled with an antialiased
+bilinear filter (92 -> 46 for up-block 2 at 736) instead of plain bilinear sampling, which skips half the cells.
 Grid: SD 2.1 at sd_image_size 736 -> latent 92 (VAE /8) -> up-block 1 at 1/16 of the input = 46 cells,
 the same grid as DINOv2 at 644 / 14. Other sizes are bilinearly resized to the DINOv2 grid.
 diffusers is imported here only, and this module only when fusion != "none".
@@ -49,7 +53,9 @@ def _load(cls, source, revision, subfolder, dtype):
 
 
 class SDFeatures(nn.Module):
-    """forward(x [B, 3, S, S] DINO-normalised, out_hw) -> L2-normalised features [B, out_dim, h, w], float32."""
+    """forward(x [B, 3, S, S] DINO-normalised, out_hw, n_samples) -> L2-normalised features [B, out_dim, h, w], float32.
+
+    The caller picks n_samples (CorrespondenceModel: 1 in training, sd_noise_samples at eval)."""
 
     def __init__(self, cfg):
         super().__init__()
@@ -97,15 +103,20 @@ class SDFeatures(nn.Module):
         del text_encoder, tokenizer
 
         raw_blocks = cfg.get("sd_up_blocks")
-        self.up_blocks = sorted({int(b) for b in raw_blocks}) if raw_blocks else [int(cfg["sd_up_block"])]
+        # Config order, not sorted: the concatenation order is part of the checkpoint (fusion.inp weights).
+        self.up_blocks = list(dict.fromkeys(int(b) for b in raw_blocks)) if raw_blocks else [int(cfg["sd_up_block"])]
         for b in self.up_blocks:
             if not 0 <= b < len(self.unet.up_blocks):
                 raise ValueError(f"sd_up_block must be in [0, {len(self.unet.up_blocks)}), got {b}")
         self.use_mid_block = bool(cfg.get("sd_mid_block", False))
-        self.stop_block = max(self.up_blocks)
+        # Per-block L2 before the concat only for a block list (sd_up_blocks) or with the mid block.
+        self.multi = bool(raw_blocks) or self.use_mid_block
+        self.stop_block = max(self.up_blocks)  # up_blocks run 0, 1, 2, ...: this one is reached last
+        self.antialias_pool = bool(cfg.get("sd_antialias_pool", False))
+        self.seed = cfg.get("seed", 0)
         self.image_size = cfg["sd_image_size"]
-        # Clamped for tiny test schedulers with fewer steps.
         self.add_noise = bool(cfg.get("sd_add_noise", True))
+        # Clamped for tiny test schedulers with fewer steps.
         self.timestep = min(int(cfg["sd_timestep"]), scheduler.config.num_train_timesteps - 1)
         alpha = scheduler.alphas_cumprod[self.timestep].item()
         self.noise_scale = (alpha ** 0.5, (1 - alpha) ** 0.5)
@@ -122,13 +133,11 @@ class SDFeatures(nn.Module):
             raise ValueError(f"sd_image_size {self.image_size} must be a multiple of the VAE factor {vae_factor}")
         latent = self.image_size // vae_factor
         self.noise_samples = max(1, int(cfg.get("sd_noise_samples", 1)))
-        g = torch.Generator().manual_seed(cfg.get("seed", 0))
-        noise = torch.randn(self.noise_samples, self.unet.config.in_channels, latent, latent, generator=g)
+        self.noise_shape = (1, self.unet.config.in_channels, latent, latent)
         mean = torch.tensor(cfg["image_mean"], dtype=torch.float32).view(1, 3, 1, 1)
         std = torch.tensor(cfg["image_std"], dtype=torch.float32).view(1, 3, 1, 1)
         # Not persistent: rebuilt from cfg, never in checkpoints.
         self.register_buffer("prompt", prompt.to(dtype), persistent=False)
-        self.register_buffer("noise", noise, persistent=False)
         self.register_buffer("mean", mean, persistent=False)
         self.register_buffer("std", std, persistent=False)
 
@@ -148,8 +157,14 @@ class SDFeatures(nn.Module):
                 raise _StopForward
         return _hook
 
+    def _noise(self, k):
+        """Fixed noise of sample k [1, C, h, w]: seed + k, so sample 0 is the single-sample noise."""
+        g = torch.Generator().manual_seed(self.seed + k)
+        return torch.randn(*self.noise_shape, generator=g)
+
     def train(self, mode=True):
-        """UNet/VAE always stay in eval mode; track parent mode to use 1 noise sample in train vs K in eval."""
+        """UNet/VAE always stay in eval mode; the parent mode is tracked for forward_multiscale's default
+        (1 noise sample in training, sd_noise_samples at eval)."""
         self._eval_mode = not bool(mode)
         return super().train(False)
 
@@ -166,8 +181,8 @@ class SDFeatures(nn.Module):
         return self
 
     @torch.no_grad()
-    def _extract_raw_blocks(self, x):
-        """Run VAE + UNet once per noise draw; yield dict {block_key: float32 tensor} per draw."""
+    def _extract_raw_blocks(self, x, n_samples):
+        """Run VAE + UNet once per noise draw; return a list (one per draw) of {block_key: float32 [B, C_b, H_b, W_b]}."""
         p = next(self.unet.parameters())
         rgb = (x.float() * self.std + self.mean) * 2 - 1
         if tuple(rgb.shape[-2:]) != (self.image_size, self.image_size):
@@ -176,12 +191,11 @@ class SDFeatures(nn.Module):
         a, b = self.noise_scale
         t = torch.full((x.shape[0],), self.timestep, device=x.device, dtype=torch.long)
         prompt = self.prompt.expand(x.shape[0], -1, -1)
-        n_draws = 1 if not self.add_noise else (self.noise_samples if self._eval_mode else 1)
-
         draws = []
-        for k in range(n_draws):
+        for k in range(n_samples if self.add_noise else 1):
             if self.add_noise:
-                noise = self.noise[k : k + 1].expand(x.shape[0], -1, -1, -1)
+                # Same noise for every image: features do not depend on the batch or on source / target.
+                noise = self._noise(k).to(x.device).expand(x.shape[0], -1, -1, -1)
                 noisy = (a * latents.float() + b * noise).to(p.dtype)
             else:
                 noisy = latents.to(p.dtype)
@@ -194,10 +208,23 @@ class SDFeatures(nn.Module):
             self._captured = {}
         return draws
 
+    def _resize(self, feats, out_hw):
+        """Bilinear resize of a block map [B, C, H, W] to out_hw; antialiased when downsampling and sd_antialias_pool."""
+        if tuple(feats.shape[-2:]) == out_hw:
+            return feats
+        down = feats.shape[-2] > out_hw[0] or feats.shape[-1] > out_hw[1]
+        return F.interpolate(feats, size=out_hw, mode="bilinear", align_corners=False,
+                             antialias=self.antialias_pool and down)
+
     @torch.no_grad()
-    def forward_multiscale(self, x):
-        """Extract list of L2-normalised float32 block feature maps [B, C_b, H_b, W_b] at native scales."""
-        draws = self._extract_raw_blocks(x)
+    def forward_multiscale(self, x, n_samples=None):
+        """List of L2-normalised float32 block maps [B, C_b, H_b, W_b] at native scales (backbone="sd").
+
+        Draws are normalised before averaging (unlike forward). n_samples None = 1 in training,
+        sd_noise_samples at eval."""
+        if n_samples is None:
+            n_samples = self.noise_samples if self._eval_mode else 1
+        draws = self._extract_raw_blocks(x, n_samples)
         accs = [None] * len(self.block_keys)
         for captured in draws:
             for i, key in enumerate(self.block_keys):
@@ -206,19 +233,17 @@ class SDFeatures(nn.Module):
         return [F.normalize(f, dim=1) if len(draws) > 1 else f for f in accs]
 
     @torch.no_grad()
-    def forward(self, x, out_hw):
-        target_hw = tuple(out_hw)
-        acc = None
-        for captured in self._extract_raw_blocks(x):
-            parts = []
-            for key in self.block_keys:
-                f = captured[key]
-                if tuple(f.shape[-2:]) != target_hw:
-                    f = F.interpolate(f, size=target_hw, mode="bilinear", align_corners=False)
-                parts.append(F.normalize(f, dim=1))
-            sample_feat = F.normalize(torch.cat(parts, dim=1), dim=1) if len(parts) > 1 else parts[0]
-            acc = sample_feat if acc is None else (acc + sample_feat)
-        return F.normalize(acc, dim=1)
+    def forward(self, x, out_hw, n_samples=1):
+        # sd-branch semantics (the 0.74 checkpoint): raw block features are averaged over the noise
+        # samples BEFORE the resize; per-block L2 only for a block list.
+        draws = self._extract_raw_blocks(x, n_samples)
+        out_hw = tuple(out_hw)
+        outs = []
+        for key in self.block_keys:
+            feats = sum(d[key] for d in draws) / len(draws) if len(draws) > 1 else draws[0][key]
+            feats = self._resize(feats, out_hw)
+            outs.append(F.normalize(feats, dim=1) if self.multi else feats)
+        return F.normalize(torch.cat(outs, dim=1), dim=1)
 
 
 class _LayerNorm2d(nn.Module):

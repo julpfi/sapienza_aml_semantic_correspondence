@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 COMMANDS = {
-    "compileall": ["-m", "compileall", "-q", "-f", "run.py", "src", "data", "scripts", "tests"],
+    "compileall": ["-m", "compileall", "-q", "-f", "run.py", "src", "data", "scripts", "tests", "part2"],
     "pip_check": ["-m", "pip", "check"],
     "submit_dry_run": ["run.py", "--mode", "submit", "--dry-run"],
     "check_augmentation": ["scripts/check_augmentation.py"],
@@ -33,6 +33,9 @@ COMMANDS = {
     "check_sd_fusion": ["scripts/check_sd_fusion.py"],
     "check_transforms": ["scripts/check_transforms.py"],
     "compare_runs_self_test": ["scripts/compare_runs.py", "--self-test"],
+    "check_matching_c1": ["scripts/check_matching_c1.py"],
+    "check_part2_analysis": ["scripts/check_part2_analysis.py"],
+    "check_part2_wiring": ["scripts/check_part2_wiring.py"],
 }
 
 
@@ -45,7 +48,7 @@ def test_check(name):
 
 def test_every_module_imports():
     names = ["run"]
-    for package in ("src", "src.models", "src.utils", "data"):
+    for package in ("src", "src.models", "src.utils", "data", "part2"):
         module = importlib.import_module(package)
         names += [m.name for m in pkgutil.iter_modules(module.__path__, package + ".") if not m.ispkg]
     assert len(names) > 20

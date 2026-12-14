@@ -148,6 +148,15 @@ BASE = {
     "feat_upsample": 2,                # bilinear upsampling of the target feature map
     "csls_weight": 0.0,                # >0 subtracts CSLS hubness baseline (top-k mean src sim per trg cell)
     "csls_k": 10,                      # number of top source patches averaged for CSLS hubness
+    # C1 of docs/up_to_date.md (inference only; the sweep picks the values). 0 = off for each.
+    "graph_smooth_t": 0.0,             # G1 heat diffusion on the target similarity map, total diffusion time t:
+                                       # graph_smooth_steps explicit steps sim <- sim - (t / steps) * L sim, L = normalised
+                                       # Laplacian of 4-neighbour cells weighted by feature cosine; >= 0, keep t / steps < 1
+    "graph_smooth_steps": 10,          # number of explicit steps of size t / steps when graph_smooth_t > 0 (int >= 1)
+    "pair_consistency_weight": 0.0,    # G2 rerank: penalty weight of a candidate's displacement inconsistency with the
+                                       # pair's other matches; >= 0
+    "pair_consistency_topk": 5,        # candidate peaks (top-M) scored by the rerank (int >= 1)
+    "cycle_check_weight": 0.0,         # rerank: penalty weight of the cycle (mutual nearest neighbour) error; >= 0
     "flip_test": False,                # try a mirrored source and keep the better global alignment
     "feature_cache_size": 256,         # images kept in memory during inference
     "cache_features_to_disk": False,   # frozen mode only: store backbone features in features_dir
@@ -165,7 +174,10 @@ BASE = {
     "lr_backbone": 1.5e-5,             # top trained block (11) and the final LayerNorm
     "layer_decay": 0.75,               # block i from the top gets lr_backbone * layer_decay**i (block 10: 1.125e-5)
     "warmup_epochs": 1.5,              # v2: 1.0. OneCycleLR warmup length in epochs; the peak lr is its last update
-    "weight_decay": 0.05,              # AdamW, on every trained parameter
+    "weight_decay": 0.05,              # AdamW, on every trained parameter (see wd_exclude_norm_bias)
+    # C2 / W5 of docs/up_to_date.md: True = no weight decay on biases, norm weights (params with ndim <= 1) and the
+    # fusion mix conv weight (starts at [I | I]; decay would pull it towards 0, not towards I). False = old behaviour.
+    "wd_exclude_norm_bias": False,
     "grad_clip": 10.0,                 # max total gradient norm
     # Loss (src/models/loss.py explains both):
     #   "soft_ce"  = cross-entropy with Gaussian bumps on ALL accepted targets (v2). Floor > 0, the
@@ -238,6 +250,12 @@ BASE = {
     "adapter_layers": 2,               # bottleneck blocks after the 1x1 input convolution
     "adapter_dim": 256,                # bottleneck width
     "lr_adapter": 3e-4,                # peak lr of the adapter (the old head at 1e-3 flattened the maps); used with fusion only
+    "lr_mix": 1e-4,                    # "adapter_mix": peak lr of the mix conv, its own group (W&B lr/mix); None = in the adapter group.
+                                       # Below lr_adapter: mix starts at [I | I] and also multiplies the DINOv2 features
+    # C2 / W2 of docs/up_to_date.md: True = SD block maps larger than the feature grid (up-block 2: 92 -> 46 cells) are
+    # downsampled with an antialiased bilinear filter (F.interpolate antialias=True); upsampling is unchanged.
+    # False = plain bilinear (old behaviour, the 0.74 checkpoint). Changes the features: needs a new training run.
+    "sd_antialias_pool": False,
 
     # --- Transformation-aware additions (branch giuseppe) ---
     # 1. Cross-image spatial context & multi-scale geometric adapter (src/models/cross_transform.py):
@@ -272,6 +290,11 @@ BASE = {
     "aug_blur_prob": 0.05,             # v2: 0.1
     "aug_edge_margin": 14,             # px in resized space: points closer to the border reject the augmentation
     "aug_max_tries": 3,
+    # C2 / W3 of docs/up_to_date.md: object-centric crop of both images (zoom-like framing in training, to match the
+    # 2-stage object_zoom at test). Box = 5-95 % percentile box of the pair's source points + aug_object_crop_margin,
+    # same rule as zoom.bbox_crop. Probability in [0, 1]; 0 = off (old behaviour).
+    "aug_object_crop_p": 0.0,
+    "aug_object_crop_margin": 0.25,    # relative margin around that box (zoom_margin uses the same value)
     "label_jitter": 0.25,              # std of the noise on target labels, in patches (GeoAware-SC); 0 = off (v2: 0.5)
 
     # --- Evaluation ---
@@ -292,6 +315,11 @@ BASE = {
     "sweep_soft_temperature": [0.02, 0.04],
     "sweep_image_size": [],            # e.g. [644, 756, 840, 952] (multiples of 14); [] = image_size only
     "sweep_model_id": [],              # e.g. ["facebook/dinov2-base", "facebook/dinov2-large"]; [] = model_id only
+    # C1 inference keys (docs/up_to_date.md), swept by src/sweep.py: list of values, None = only the current value.
+    "sweep_csls_weight": None,         # e.g. [0.0, 0.5, 1.0]
+    "sweep_graph_smooth_t": None,      # e.g. [0.0, 0.1, 0.2]
+    "sweep_pair_consistency_weight": None,  # e.g. [0.0, 0.5, 1.0]
+    "sweep_cycle_check_weight": None,  # e.g. [0.0, 0.5, 1.0]
     "sweep_model_revisions": {         # pinned Hub commits of the other sweep models (model_id uses model_revision)
         "facebook/dinov2-large": "47b73eefe95e8d44ec3623f8890bd894b6ea2d6c",  # Hub commit, checked 2026-11-04
     },
@@ -314,6 +342,8 @@ V3_OFF = {
     "backbone": "dinov2", "sd_up_blocks": None, "sd_mid_block": False, "sd_noise_samples": 1,
     "sd_cleandift_repo": None, "sd_cleandift_file": None, "sd_add_noise": True,
     "sd_proj_dim": 256, "sd_mix_init": None, "adapter_dropout": 0.0, "adapter_bottleneck": False,
+    "lr_mix": None, "aug_object_crop_p": 0.0, "wd_exclude_norm_bias": False, "sd_antialias_pool": False,
+    "graph_smooth_t": 0.0, "pair_consistency_weight": 0.0, "cycle_check_weight": 0.0,
 }
 
 # v2 values of the training, augmentation and fusion keys that D-008 changed. BASE updated with these = the v2 training
@@ -330,6 +360,8 @@ V2_TRAINING = {
     "backbone": "dinov2", "sd_up_blocks": None, "sd_mid_block": False, "sd_noise_samples": 1,
     "sd_cleandift_repo": None, "sd_cleandift_file": None, "sd_add_noise": True,
     "sd_proj_dim": 256, "sd_mix_init": None, "adapter_dropout": 0.0, "adapter_bottleneck": False,
+    "lr_mix": None, "aug_object_crop_p": 0.0, "wd_exclude_norm_bias": False, "sd_antialias_pool": False,
+    "graph_smooth_t": 0.0, "pair_consistency_weight": 0.0, "cycle_check_weight": 0.0,
 }
 
 # Unified winners preset: lorav2 attention+MLP LoRA (less overfitting on unseen test images) +
@@ -361,7 +393,7 @@ UNIFIED_LORA = {
 }
 
 # Stronger backbone upgrade: exact 0.64851 UNIFIED_LORA recipe on facebook/dinov2-large (304M, 24 blocks, 1024-d).
-# Uses the same legacy val split, final layer -1, 92x92 adaptive loss, and 2-stage object zoom (0.70 LB).
+# Uses the same legacy val split, final layer -1, 92x92 adaptive loss, and 2-stage object zoom.
 UNIFIED_LORA_LARGE = {
     **UNIFIED_LORA,
     "model_id": "facebook/dinov2-large",
@@ -370,7 +402,9 @@ UNIFIED_LORA_LARGE = {
     "lr_lora": 8e-5,
 }
 
-# D-009 (sd branch, 0.69 LB): UNIFIED_LORA_LARGE + frozen SD 2.1 multi-block [0, 1, 2] adapter fusion.
+# D-009: UNIFIED_LORA_LARGE plus frozen Stable Diffusion features through the adapter. SD 2.1 up-blocks 0, 1 and 2
+# at sd_image_size 736 are 23, 46 and 92 cells; all are resized to the 46-cell DINOv2 grid. The adapter in-conv maps
+# 1280 + 1280 + 640 channels to 1024. The adapter output layer is zero-initialised, so update 0 is the DINOv2-L LoRA model.
 UNIFIED_LORA_LARGE_SD = {
     **UNIFIED_LORA_LARGE,
     "fusion": "adapter",
@@ -379,10 +413,33 @@ UNIFIED_LORA_LARGE_SD = {
     "adapter_dropout": 0.2,
 }
 
-# D-011 (sd branch): UNIFIED_LORA_LARGE_SD with learned 1x1 conv merging DINOv2 and the SD adapter output.
+# D-011: UNIFIED_LORA_LARGE_SD with a learned 1x1 conv merging DINOv2 and the adapter output; starts as the adapter model.
+# Training augmentation: pair flip (flip_augment) on; rotation 25 deg and crop [0.45, 1.0] from UNIFIED_LORA, the
+# other aug_* probabilities from BASE. flip_test = mirrored-source test at evaluation. grad_clip 15: the SD adapter
+# raises the global gradient norm (docs/explaination.md section 6).
+# One bottleneck block (adapter_layers 1; 0 = linear projection only). The mix conv has its own lr (lr_mix).
+# Loss temperature: linear ramp 0.07 -> 0.02 over the first 3 epochs.
+# sd branch c5cf55d: 0.74 LB. Keep this dict unchanged: it reproduces that checkpoint.
 UNIFIED_LORA_LARGE_SD_MIX = {
     **UNIFIED_LORA_LARGE_SD,
     "fusion": "adapter_mix",
+    "adapter_layers": 1,
+    "lr_mix": 1e-4,
+    "loss_temperature_start": 0.07,
+    "loss_temperature": 0.02,
+    "loss_temperature_epochs": 3.0,
+    "flip_augment": True,
+    "flip_test": True,
+    "grad_clip": 15.0,
+}
+
+# C2 of docs/up_to_date.md: UNIFIED_LORA_LARGE_SD_MIX plus object-centric crop augmentation (W3), no weight decay on
+# norms / biases / the mix conv (W5) and antialiased SD pooling (W2). Changes features and training: needs a new run.
+UNIFIED_LORA_LARGE_SD_MIX_V2 = {
+    **UNIFIED_LORA_LARGE_SD_MIX,
+    "aug_object_crop_p": 0.5,
+    "wd_exclude_norm_bias": True,
+    "sd_antialias_pool": True,
 }
 
 # Experiment 1: Shrink adapter bottleneck (3200 -> 256 -> 1024, 1 block; ~1.67M adapter params vs 6.56M).
@@ -509,6 +566,7 @@ PRESETS = {
     "unified_lora_large": UNIFIED_LORA_LARGE,
     "unified_lora_large_sd": UNIFIED_LORA_LARGE_SD,
     "unified_lora_large_sd_mix": UNIFIED_LORA_LARGE_SD_MIX,
+    "unified_lora_large_sd_mix_v2": UNIFIED_LORA_LARGE_SD_MIX_V2,
     "unified_lora_large_sd_slim": UNIFIED_LORA_LARGE_SD_SLIM,
     "unified_lora_large_sd_t100": UNIFIED_LORA_LARGE_SD_T100,
     "unified_lora_large_sd_hi": UNIFIED_LORA_LARGE_SD_HI,
@@ -520,7 +578,7 @@ PRESETS = {
     "cleandift_hyper": CLEANDIFT_HYPER,
     "cleandift_frozen": CLEANDIFT_FROZEN,
 }
-ACTIVE_PRESET = None
+ACTIVE_PRESET = "unified_lora_large_sd_mix_v2"
 
 
 def resolve_paths(cfg):
@@ -543,12 +601,14 @@ def resolve_paths(cfg):
 def get_config(preset=None):
     """A copy of BASE (optionally updated with a named preset) with paths resolved for the runtime."""
     cfg = deepcopy(BASE)
+    cfg["preset"] = "none"
     chosen = preset or os.environ.get("SC_PRESET") or ACTIVE_PRESET
     if chosen and chosen != "none":
         norm = chosen.replace("-", "_")
         if norm not in PRESETS:
             raise ValueError(f"Unknown preset {chosen!r}. Use one of {sorted(PRESETS)} or 'none'.")
         cfg.update(deepcopy(PRESETS[norm]))
+        cfg["preset"] = norm  # saved in config.json and the W&B config
     return resolve_paths(cfg)
 
 

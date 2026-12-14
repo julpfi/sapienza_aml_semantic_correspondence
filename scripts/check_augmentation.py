@@ -22,19 +22,13 @@ from src.augment import _margins, augment_sample  # noqa: E402
 from src.config import get_config  # noqa: E402
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--n", type=int, default=8, help="pairs to draw")
-    parser.add_argument("--checks", type=int, default=500, help="augmentations checked for the edge rule")
-    args = parser.parse_args()
-    cfg = get_config()
-    random.seed(cfg["seed"])
-    dataset = build_dataset(cfg, "train")
-
-    violations, dropped, near_edge_in_data = 0, 0, 0
-    for i in range(args.checks):
+def check_edge_rule(dataset, cfg, n_checks, label):
+    """Augment n_checks samples and count points that ended next to the border. Returns that count."""
+    violations, dropped, near_edge_in_data, cropped = 0, 0, 0, 0
+    for i in range(n_checks):
         s = dataset[i % len(dataset)]
         a = augment_sample(s, cfg)
+        cropped += a["trg_img"].size != s["trg_img"].size
         for orig_img, orig_xy, img, xy in ((s["src_img"], s["src_xy"][None], a["src_img"], a["src_xy"][None]),
                                            (s["trg_img"], s["trg_xys"], a["trg_img"], a["trg_xys"])):
             w = orig_img.size[0]
@@ -48,9 +42,24 @@ def main():
                 else:
                     violations += 1
         dropped += len(s["trg_xys"]) - len(a["trg_xys"])
-    print(f"edge rule: {violations} points moved next to the border in {args.checks} augmented samples "
+    print(f"[{label}] edge rule: {violations} points moved next to the border in {n_checks} augmented samples "
           f"(must be 0); {near_edge_in_data} points were already near the border in the data; "
-          f"{dropped} accepted targets dropped")
+          f"{dropped} accepted targets dropped; {cropped} target images changed size")
+    return violations
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--n", type=int, default=8, help="pairs to draw")
+    parser.add_argument("--checks", type=int, default=500, help="augmentations checked for the edge rule")
+    args = parser.parse_args()
+    cfg = get_config("none")  # independent of ACTIVE_PRESET
+    random.seed(cfg["seed"])
+    dataset = build_dataset(cfg, "train")
+    bad = check_edge_rule(dataset, cfg, args.checks, "default")
+    bad += check_edge_rule(dataset, {**cfg, "aug_object_crop_p": 1.0}, args.checks, "aug_object_crop_p=1")
+    if bad:
+        sys.exit(1)
 
     import matplotlib
 

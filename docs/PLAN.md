@@ -1,135 +1,144 @@
-# Plan: orientation-aware training + LoRA/EMA + SD fusion on branch `sd`
+# PLAN: merge `sd` into `giuseppe` + Part 1 C1/C2 + Part 2 K1/K2 (Strategy 5, Strategy 4 upgrades)
+
+Status: approved 2026-12-13 (all resource rows). Originals of every owned file are backed up in `docs/backup_2026-12-13/`;
+sd reference copies are in the session scratchpad `sd_ref/` (extracted once with read-only `git show`).
+Ownership addendum: T1 also owns `scripts/check_transforms.py`; T2 also owns `scripts/check_augmentation.py` (W8 fix).
 
 ## Context
 
-v2 (DINOv2-B/14, last 2 blocks fine-tuned, soft-argmax window) reached val PCK@0.10 ≈ 63-66. The errors left are
-near misses (16%) and wrong-keypoint / left-right mix-ups (10%). The TASK asks for supervision changes that target
-orientation without SD first, then a cheap frozen SD test, then SD fusion only if that test passes.
+- `sd` (c5cf55d, preset `unified_lora_large_sd_mix`) scored **0.74 LB** on Part 1. The working tree is `giuseppe`
+  (Part 2 code + older Part 1). It must hold the strongest Part 1 model and the best Part 2 pipeline.
+- **Part 1 state:**
+  - `src/augment.py`, `matching.py`, `zoom.py`, `loss.py` and `data/` are identical on both branches.
+  - The differences are in `config.py`, `sd.py`, `fusion.py`, `train.py`, `models/__init__.py`, `ensemble.py`, `run.py`,
+    `check_sd_fusion.py`, `check_lora_ema.py` and `colab/run.ipynb`.
+- **Part 2:**
+  - best = Qwen-Image-Edit-2509 + `latent_diff` LD2 (0.58450);
+  - E is the bottleneck;
+  - no router, no spectral analysis;
+  - VLM prompts (Qwen2.5-VL) are on by default for `qwen_image_edit`.
+- **Your answers:**
+  1. Read `sd` only with read-only `git show sd:<path>` / `git diff sd -- <path>`, done by the lead once at the start of
+     Phase 2 into the scratchpad. No other git command, and none at all by agents.
+  2. Keep Qwen-Image-Edit; remove only the Qwen2.5-VL prompt option from the default config.
+  3. "Zoom in training" = object-centric crop augmentation.
+  4. "Task 4" = Strategy 4 (latent-difference transfer) upgrades.
 
-Your answers: build **steps 1-3** (no zoom-in / ensemble), write a **new small compare script**, SD is **allowed**
-by the competition.
+## Phase 0 findings that shape the plan
 
-Phase 0 findings (read-only):
-- Branch `sd` exists, equals `v2` at `e5cedb8`, working tree clean. The Plan A code is only on `clip`.
-- There is **no test suite** (pytest is installed, no tests). The baseline checks are
-  `python -m compileall -q run.py src data scripts` and `python run.py --mode submit --dry-run`.
-- No local GPU (torch CPU build). **All training and the SD gate run on Colab, by you.** Agents test on CPU only.
-- "Measure first" (TASK order 1) already exists: `src/metrics.py` reports `pck@0.05` and `wrong_keypoint_pct` in
-  `summary.json` and W&B. No code needed, only the compare script.
-- `.claude/settings.json` denies edits under `data/**`, so all new code goes in `src/` and `scripts/`.
-- `diffusers` and `peft` are not installed. LoRA will be hand-written (about 60 lines), so only `diffusers` is new.
-- Training is per query today (`batch_loss` in `src/train.py`, one backbone pass per query image pair);
-  augmentation is per query (`augment_sample` in `src/augment.py`).
+- **Merge rule:**
+  - Take sd's model semantics, which the 0.74 checkpoint needs:
+    - `SDFeatures.forward`: per-sample noise `seed + k`, raw features averaged before resize, 1 sample in training
+      and `sd_noise_samples` at eval;
+    - `lr_mix` group + `mix_stats`;
+    - the full `UNIFIED_LORA_LARGE_SD_MIX` preset;
+    - `cfg["preset"]` recording;
+    - `ACTIVE_PRESET`;
+    - sd's check-script sections.
+  - Keep giuseppe's additions: DINOv3, `backbone="sd"` / CleanDIFT / `SDHyperfeatureAdapter` + presets,
+    `adapter_bottleneck`, `--epochs` / `--train-on-val`, ensemble CPU-fp16 cache, wandb non-finite fix, Part 2 paths,
+    `kaggle_io` / `colab_setup` / `download_weights` (giuseppe is a superset there).
+  - `giuseppe`'s `forward_multiscale` keeps its per-draw normalisation. It only serves `backbone="sd"` presets, but its
+    draws k ≥ 1 change slightly with the seed + k noise. This is documented.
+- **`data/**` is write-denied**, so W2 "SD own resize from the PIL original" is out of scope. It needs a second tensor
+  through `data/datasets.py`. Only the antialiased 92→46 pooling is kept.
+- **No scipy** in the local env: the graph-Fourier code uses `torch.linalg.eigh` on ≤ 1024-node dense Laplacians
+  (crop downsampled). No new dependency.
+- **Weak points fixed** (simple, and justified by measured or code evidence):
+  - W3 (zoom train/test mismatch) via object-crop augmentation;
+  - W5 (weight decay on norm, bias and mix);
+  - W2 (antialias only);
+  - W8 (the check scripts fail under the active preset);
+  - W9 (branch divergence, through the merge);
+  - P-W1 (`--part1-run none`);
+  - P-W2 (shard-dependent seeds);
+  - the `latent_diff` `mean_dz` rim dilution.
+- **Not fixed:** W1 letterbox, W4, W6, C3 (ObjectFramer). There is no measurement behind them, they need medium or large
+  changes, and the framer would need data/ edits. Reasons go in `docs/NEXT_STEPS.md`.
+- **Rule for all new behaviour:**
+  - `BASE` default = old behaviour, read with `cfg.get(key, old)`, listed in `V3_OFF`.
+  - `unified_lora_large_sd_mix` stays byte-identical (it reproduces 0.74).
+  - The new preset `unified_lora_large_sd_mix_v2` = sd_mix + C2 on, and becomes `ACTIVE_PRESET`.
+  - The C1 keys stay off in presets; the sweep picks their values. It is inference-only, so it runs on existing runs.
 
-On approval, step 1 is copying this plan to `docs/PLAN.md` (plan mode allows only this file now).
-
-## Design (every feature is a `BASE` key, default off, so `sd` with defaults reproduces v2 exactly)
-
-> Superseded for the defaults by D-008 (2026-11-17, user request): `BASE` now holds the recommended stage-1 setting
-> plus `fusion` "concat"; v2 = `BASE` + `V2_TRAINING`, and the v2-equivalence checks apply `V2_TRAINING`.
-
-| Feature | Key(s) in `BASE` (`src/config.py`) | How |
-|---|---|---|
-| Marginal loss | `loss: "marginal"` (exists) | no code; a run setting |
-| Pair-batched training | `pair_batch: False`, `pair_effective_batch: 4` | one item = one pair with all its queries; one backbone pass supervises ≈ 6 queries |
-| Hard negatives | `hard_neg_weight: 1.0` (1 = off), `hard_neg_radius: 1.0`, `hard_neg_exclusion: 2.0` (cells) | cells near **other queries' accepted targets of the same pair**, minus cells near the query's own accepted targets, get `+log(weight)` on their logit before the softmax. Needs `pair_batch` |
-| LoRA | `train_mode: "lora"`, `lora_rank: 8`, `lora_alpha: 16`, `lora_dropout: 0.05`, `lora_blocks: 6`, `lr_lora: 1e-4` | wraps the query/value linears of the last N blocks; B starts at zero, so update 0 = frozen DINOv2 |
-| EMA | `ema_decay: 0.0` (0 = off; try 0.99) | average of the trainable weights; validation and `best.pt` use the averaged weights |
-| SD features | `fusion: "none" \| "concat" \| "adapter"`, `sd_model_id`, `sd_model_revision`, `sd_image_size: 736`, `sd_timestep: 261`, `sd_up_block: 1`, `sd_concat_weight: 0.5` | frozen SD UNet + VAE, fp16 on GPU, one noising step with a fixed seed, features from decoder up-block 1, empty-prompt embedding computed once. Bilinear resize to the DINOv2 grid if the shapes differ |
-| Fusion adapter | `adapter_layers: 2`, `adapter_dim: 256`, `lr_adapter: 1e-4` | `fused = normalize(dino + adapter(sd))`, last adapter layer zero-initialised, so update 0 = the DINOv2 model. `concat` (no training) is the frozen gate |
-
-Unchanged: matching, soft-argmax window, `src/evaluate.py`, `src/predict.py`, metric, split, submission, `data/`.
-Grad clip stays at the current value (10). New keys are read with `cfg.get(key, default)` so old runs still load.
-
-## Tasks (no file overlap)
+## Tasks (strictly non-overlapping ownership)
 
 | Task | Goal | Owns | Acceptance check (CPU) |
 |---|---|---|---|
-| T0 lead | `BASE` keys, `docs/PLAN.md`, `docs/decisions.md` | `src/config.py`, `docs/PLAN.md`, `docs/decisions.md` | compileall + dry-run pass |
-| T1 trainer | Pair dataset, pair augmentation, pair loss with hard negatives, training-loop wiring (also the hooks for T2/T3: LoRA and adapter parameter groups, EMA update / swap) | `src/train.py`, `src/augment.py`, `src/models/loss.py`, `src/pair_batch.py` (new), `scripts/check_pair_batch.py` (new) | with `hard_neg_weight 1` the pair loss equals the mean of the existing per-query `matching_loss` (1e-5); hard-negative mask is correct on a synthetic pair; all keys off → the first 3 batches and their loss match HEAD `src/train.py` |
-| T2 lora-ema | LoRA module + EMA helper | `src/models/lora.py` (new), `src/utils/ema.py` (new), `scripts/check_lora_ema.py` (new) | LoRA at init gives features equal to frozen (1e-6); only LoRA params trainable; checkpoint save → rebuild → load round-trip; EMA math on a toy model |
-| T3 sd-fusion | SD feature extractor, concat and adapter fusion, model wiring (calls `apply_lora`) | `src/models/sd.py` (new), `src/models/fusion.py` (new), `src/models/__init__.py`, `scripts/check_sd_fusion.py` (new) | on a tiny SD test pipeline: feature shape, determinism (same seed → same features), adapter at init gives `fused == dino` (1e-6), `fusion "none"` path unchanged, flip cache keys still work |
-| T4 tools-docs | Paired compare script, run book, dependency pin, Colab notes | `scripts/compare_runs.py` (new), `docs/experiments-sd.md` (new), `docs/RUN.md`, `environment.yml`, `colab/run.ipynb` | `compare_runs.py` on two fake `per_query.csv` gives the expected difference, interval and refuses mismatched query ids or matching settings |
+| **T0 lead** | Copy the plan to `docs/PLAN.md`. Run `git show sd:<f>` for the 10 differing files into `<scratchpad>/sd_ref/` (only git use). Wire new tests. Write the docs at the end. | `docs/PLAN.md`, `docs/NEXT_STEPS.md`, `docs/RESUME.md`, `docs/decisions.md` (D-012..D-015), `tests/test_v3.py` | the files exist; pytest collects the new checks |
+| **T1 merge + C2** (implementer, opus) | Port the sd semantics listed above into giuseppe. Add every new `BASE` key for all tasks: `aug_object_crop_p` 0, `aug_object_crop_margin` 0.25, `wd_exclude_norm_bias` False, `sd_antialias_pool` False, `graph_smooth_t` 0, `pair_consistency_weight` 0, `pair_consistency_topk` 5, `cycle_check_weight` 0, plus `V3_OFF`. New preset `unified_lora_large_sd_mix_v2` (C2 on: object crop p 0.5, wd exclude, antialias pool); `ACTIVE_PRESET` = it. W5 param-group split in `train.py`. Antialiased pooling in `sd.py`. Check scripts run under any preset (W8). | `src/config.py`, `src/models/sd.py`, `src/models/fusion.py`, `src/train.py`, `src/models/__init__.py`, `src/models/ensemble.py`, `run.py`, `scripts/check_sd_fusion.py`, `scripts/check_lora_ema.py`, `scripts/check_pair_batch.py`, `colab/run.ipynb`, `docs/RUN.md` | `unified_lora_large_sd_mix` resolves exactly to sd's dict (dict compare against the sd_ref config); SD features with sd's forward on the tiny pipeline equal the sd_ref implementation (≤ 1e-6, n_samples 1 and 4); `lr/mix` group exists; wd-exclude groups split correctly; `sd_mix` preset build + `best.pt` round trip; every check script passes with no `SC_PRESET` |
+| **T2 Part 1 C1 + object crop** (implementer, sonnet) | (a) `augment.py`: object-centric crop with prob `aug_object_crop_p`, box = pair `source_xy` 5–95% + margin (same rule as `zoom.bbox_crop`), edge-margin rule, applied to both images. (b) `matching.py`: G1 `graph_smooth` (heat diffusion `sim ← sim − τ L sim`, K steps, 4-neighbour edges weighted by target feature cosine); `rerank_candidates` (top-M peaks; score = sim − μ·pair displacement inconsistency vs. the pair's context matches (G2) − ν·cycle error (mutual-NN)). (c) `zoom.py`: pass the stage-1 context matches to the rerank. (d) `sweep.py`: add `csls_weight`, `graph_smooth_t`, `pair_consistency_weight`, `cycle_check_weight` to the sweep grid. (e) new check script. | `src/augment.py`, `src/models/matching.py`, `src/models/zoom.py`, `src/sweep.py`, `scripts/check_matching_c1.py` (new) | all keys at 0 give bit-identical predictions on a synthetic pair; `graph_smooth` keeps an isolated true peak region and removes an isolated spike; G2 picks the consistent candidate on a synthetic swap; object crop keeps all alive points, and boxes are inside the image; existing `check_augmentation.py` still passes |
+| **T3 Part 2 analysis** (implementer, sonnet) | New `part2/analysis.py` (CPU, numpy + torch): part graph inside clean MS ⊕ 1 px (background excluded by construction), normalised Laplacian + `eigh`, band energies, `EditProfile`, `route()` (§5 of the strategies doc: kind → ld_scales, ld_strengths, qwen_modes, g5 flag, text template), G5 `graph_color_transfer(T, MT, S, Sp, MS)`, `hf_energy`, `d_color`. | `part2/analysis.py` (new), `scripts/check_part2_analysis.py` (new) | synthetic tests: identity edit → zero change, profile "null"; pure hue shift → kind "colour", G5 reproduces the shift on another shape within 2 Lab; stripes → "texture"; injected speckle raises HF; tiny mask (< 30 nodes) falls back to the mean shift; runs in < 1 s per example on CPU |
+| **T4 Part 2 wiring = Strategy 5 + K1/K2 + Strategy 4** (implementer, opus) | `edit.py`: `--router on` (default on; `off` = today byte-identical) sets per-example LD grid / Qwen modes / prompt template; VLM prompts **off by default** (`--vlm` opt-in; Qwen gets the router's template text); reranker v2 (`--rerank v2`: CLIP E − λ_hf·HF excess − λ_c·D_color, every term logged to `candidates.csv`); magnitude calibration (one extra LD pass when the ratio is < 0.9 and cos > 0.3); seeds from `example_id` (P-W2). `latent_diff.py`: hard-mask `mean_dz` normaliser; `init_image` (G5 initialisation = LD3 candidate). `localize.py`: P-W1. `colab/part2_run.ipynb`: the best pipeline (localize fused LoRA + frozen → Qwen + LD → ensemble) with the new defaults, no VLM cell. | `part2/edit.py`, `part2/latent_diff.py`, `part2/localize.py`, `colab/part2_run.ipynb`, `part2/results.md` (new "planned K1/K2" rows, no scores) | `python -m part2.edit --help` lists the flags; a CPU stub test (backends mocked) shows the router → per-example grid, reranker v2 = the old score when λ = 0, calibration triggers only under its condition, seed independent of shard; compileall; `--router off --rerank v1 --vlm` reproduces the old command line |
+| **T5 review** (code-reviewer, opus, `mode: report`) | Audit all changes against `docs/PLAN.md`; writes `docs/reviews/2026-12-13-merge-c1c2-k1k2.md` | report file only | every plan row checked; issues fixed by the owning implementer or listed in RESUME |
+| **CEO** (ceo agent, opus, read-only oversight) | Tracks the definition of done; checks acceptance outputs, the zero-git rule, and that the docs hold real outputs; reports gaps to the lead | none (read-only) | DoD checklist all ✓ or listed |
 
-Reuse, do not rewrite: `read_queries` / `QueryDataset` (`data/datasets.py`), `flip_sample`, `to_resized`,
-`preprocess_image` (`data/transforms.py`), `_augment_image` / `_geometric` (`src/augment.py`),
-`positive_cells`, `target_distribution`, `matching_loss` (`src/models/loss.py`), `trainable_state` /
-`load_model_weights` (`src/utils/checkpoint.py`, already saves any `requires_grad` parameter, so LoRA and
-adapter weights need no change there), `PCKMeter` error types (`src/metrics.py`), `local_model_dir`
-(`src/models/backbone.py`).
+**Order:**
+1. T0 (scratchpad refs + PLAN).
+2. T1 (it adds all `BASE` keys first).
+3. T2 ‖ T3.
+4. T4, after T3's API is fixed: it imports `part2.analysis`, and T3 delivers the stub signatures first.
+5. Lead: tests + full suite.
+6. T5 review + CEO DoD check.
+7. Fixes.
+8. RESUME + NEXT_STEPS.
 
-Order: T0 → T1, T2, T3, T4 in parallel → T1 wires the T2/T3 hooks into `src/train.py` → verification → review.
+The CEO is spawned when execution starts and runs alongside. Subagents can't spawn agents, so the lead does all the
+spawning.
 
-## Proposed team (5 agents)
+## Agent team (6)
 
-| Role | Count | Model | Owns | Why |
+| Role | Agent (.claude/agents) | Model | Tasks | Why |
 |---|---|---|---|---|
-| Lead (this session) | 1 | Fable | T0, briefs, integration decisions, `docs/RESUME.md` | one owner for `src/config.py` and the plan |
-| trainer | 1 | Opus | T1 | `src/train.py` is the riskiest file (resume, schedules, equivalence) |
-| lora-ema | 1 | Sonnet | T2 | small, well-specified modules |
-| sd-fusion | 1 | Opus | T3 | diffusers internals and the identity-at-init guarantees |
-| tools-docs | 1 | Sonnet | T4 | independent script and docs |
-| reviewer | 1 | Opus, read-only | wrote no code; checks the diff against this plan | TASK Phase 3 |
+| Lead | this session | Opus | T0, integration, tests, docs | one owner of the plan and of the read-only git extraction |
+| merge-c2 | implementer | opus | T1 | checkpoint-compatible merge of sd semantics; the riskiest Part 1 work |
+| part1-c1 | implementer | sonnet | T2 | self-contained inference + augmentation modules |
+| part2-analysis | implementer | sonnet | T3 | pure CPU math module with synthetic tests |
+| part2-wiring | implementer | opus | T4 | 3600-line `edit.py`; must stay byte-identical with flags off |
+| reviewer | code-reviewer (`mode: report`) | opus | T5 | wrote no code |
+| overseer | ceo | opus | DoD | requested by the execution directive |
 
-Agents are general-purpose subagents with self-contained briefs pointing at `docs/PLAN.md`. The existing
-`code-reviewer` runs a quality pass after the reviewer. Worktrees are not needed: files do not overlap.
+## Resource request (nothing is used until you approve each row)
 
-## RESOURCE REQUEST (nothing is installed, downloaded or called until you approve each row)
-
-| # | Resource | Type | Why it is needed | What happens without it |
+| # | Resource | Type | Why it's needed | Without it |
 |---|---|---|---|---|
-| 1 | `diffusers` (one pinned version) added to `environment.yml` and pip-installed into the local `advance` env | New dependency + package install | SD UNet / VAE loading and the noising step | No SD code can run; the plan shrinks to T1, T2, T4 |
-| 2 | Hugging Face Hub and PyPI lookups (read-only web requests) | Internet access | Confirm which SD 2.1 repo is still downloadable, pin its commit, pick a `diffusers` version compatible with transformers 5.22.1 / torch 2.15 | `sd_model_id` / revision and the pin stay as placeholders you fill in; risk of a first failure on Colab |
-| 3 | Download of a tiny SD test pipeline (a few MB) from the Hub | Internet access (external download) | CPU smoke test of the SD extractor and fusion (`check_sd_fusion.py`) | SD code is only compile-checked; its first real execution is your Colab gate |
-| 4 | Subagents (4 implementers + 1 reviewer, models as in the team table) | Claude usage | parallel work with separate file ownership | I do the tasks one after another in this session: slower, same result |
+| 1 | Read-only `git show sd:<path>` / `git diff sd -- <path>` (lead only, once, into the scratchpad) | git read (approved in Q1) | source of the 0.74 code | merge impossible |
+| 2 | Read-only `git show julius:notebooks/kaggle_part2.ipynb` | git read (new) | exact LD2 + Qwen command of the 0.58450 submission | the notebook rebuilds the command from results.md (flags may differ slightly) |
+| 3 | Subagents: 4 implementers + reviewer + CEO (models as in the table) | Claude usage | parallel, non-overlapping work | sequential in this session |
+| 4 | Local tiny SD test pipeline already in the HF cache (no new download expected) | local cache | `check_sd_fusion.py` | that check is skipped and reported |
 
-Not requested: no API keys (I will not read `.env`; `HF_TOKEN` and `WANDB_API_KEY` are only used by you on Colab),
-no MCP server, plugin or skill, no `peft`, no `accelerate`, no full SD download locally (≈ 5 GB, Colab only),
-no Kaggle call, no W&B call (smoke runs use `wandb_mode: "disabled"`).
+Not requested: no new dependency (no scipy / skimage), no internet, no API keys or `.env`, no GPU, no Kaggle or W&B
+calls, no real training or Part 2 GPU benchmark. The GPU validation (bench16, Colab training of the v2 preset) is
+listed as your next step.
 
-## Risks and hard-to-undo items
+## Risks
 
-- **SD 2.1 availability**: the original repo may be gone; a mirror or SD 1.5 is the fallback (same UNet layout).
-- **T4 memory**: SD (fp16) live next to DINOv2 fine-tuning in fp32. The micro-batch probe runs the real forward,
-  so it adapts, but batches may get small. Fallback: `fusion` training with DINOv2 LoRA instead of unfrozen blocks.
-- **Pair batching changes the update count** (≈ 78 updates per epoch at 4 pairs instead of 127). Runs with and
-  without it differ in more than one thing; the run book compares them at their own best epoch.
-- **Hard negatives can be label noise** when another query's part is a valid match that is not in the accepted
-  list. The exclusion radius and a moderate weight (try 2-4) limit this; the paired wrong-keypoint rate decides.
-- **Validation noise** (453 queries): decisions only through `scripts/compare_runs.py`.
-- **`src/train.py` smoke edits of `BASE`** are restored to the on-disk values recorded before the edit, never to HEAD.
-- Hard to undo: nothing. Work is committed in small steps on `sd`, never pushed or merged. The only change outside
-  the repo is the `diffusers` pip install (resource 1), removable with `pip uninstall diffusers`.
+- **Checkpoint compatibility:** the 0.74 `best.pt` must load and give the same features on the merged code. T1's
+  equivalence check against the sd_ref copy guards this. Runs from giuseppe `backbone="sd"` presets may shift
+  slightly (noise k ≥ 1). This is documented.
+- **No GPU here:** Part 2 changes are verified only with CPU stubs and synthetic data; the real E gain is unmeasured.
+  The router and reranker v2 are defaults, but `--router off --rerank v1` restores today's behaviour.
+- **VLM off by default** may lower Qwen-Image-Edit's E against 0.58450 (that run used source-only VLM prompts). The
+  router's template text is the substitute. `--vlm` restores it. It must be checked on bench16 before submitting.
+- **C2 changes features** (antialias) and augmentation, so the v2 preset needs a new training run. The 0.74 preset is
+  untouched.
+- **Baseline:** 3 checks fail under the active preset (W8, known). T1 fixes this.
+- **Irreversible actions: none.** No git, no deletions; all edits stay uncommitted in the working tree. The
+  modified-files list + scratchpad copies of the originals go into RESUME "How to undo".
 
 ## Verification (Phase 3)
 
-1. `python -m compileall -q run.py src data scripts` and `python run.py --mode submit --dry-run`.
-2. `python scripts/check_pair_batch.py`, `check_lora_ema.py`, `check_sd_fusion.py`, and `compare_runs.py` on fake
-   CSVs: all PASS.
-3. v2 equivalence: with every new key at its default, the first batches and their loss match HEAD.
-4. Capped CPU smoke train (16 queries, 1 epoch, 224 px, W&B off), once per feature: `pair_batch` + hard negatives +
-   marginal; `train_mode "lora"` + EMA; `fusion "adapter"` with the tiny SD pipeline. Purpose: execute the code
-   path only. **No real fine-tuning, no uncapped evaluate.**
-5. Reviewer agent (wrote no code) checks the diff against `docs/PLAN.md`; then `code-reviewer`.
-6. There is no lint tool in the env (ruff missing) and no build step; I will say so in the report, not claim a pass.
+1. `python -m compileall -q run.py src data scripts part2 tests` and `python run.py --mode submit --dry-run`.
+2. `python -m pytest -q tests` (now including `check_matching_c1`, `check_part2_analysis`, the Part 2 stub check),
+   with no `SC_PRESET` (W8 fixed) and with `SC_PRESET=none`.
+3. `uv run ruff check .` (allowed in settings): no new errors; the pre-existing ones are listed.
+4. The acceptance checks above, with real outputs pasted into RESUME.
+5. Reviewer report + CEO DoD checklist; zero git commands after the T0 extraction (stated in RESUME).
 
-Then `docs/RESUME.md` (TASK Phase 4) with the real command outputs, and `docs/experiments-sd.md` with your Colab
-run order: B0 (v2) → marginal → pair batch + hard negatives → LoRA + EMA (paired vs the previous best) → frozen SD
-`concat` gate (pass: about +4 over frozen DINOv2 at the same settings) → adapter fusion. SD is kept only if the
-paired comparison improves PCK@0.05 or the wrong-keypoint rate.
+## Baseline (Phase 0, before any change, 2026-12-13)
 
-## Status (2026-11-16): all tasks done
-
-| Task | Status | Acceptance check, as run on the final code |
-|---|---|---|
-| T0 lead | done | `python -m compileall -q run.py src data scripts` exit 0; `python run.py --mode submit --dry-run` → "Dry run OK: all needed files are present." |
-| T1 trainer | done | `python scripts/check_pair_batch.py` → 22 PASS, "ALL PASS" (v2 reference pinned to `e5cedb8`) |
-| T2 lora-ema | done | `python scripts/check_lora_ema.py` → 22 PASS, "ALL PASS" |
-| T3 sd-fusion | done | `python scripts/check_sd_fusion.py` → 24 PASS, "0 failure(s)" (tiny SD test pipeline) |
-| T4 tools-docs | done | `python scripts/compare_runs.py --self-test` → 12 PASS, "All checks passed." |
-| Verification | done | `python -m pytest tests -q` → 10 passed (the build checks are part of the suite); `python -m ruff check .` → All checks passed!; build (no build system: bytecode compile exit 0, 27 of 27 modules import, `pip check` clean); 5 capped CPU smoke trainings |
-| Review | done | independent reviewer: PASS WITH ISSUES; 1 blocker + 4 issues fixed (commit `f9b2324`); quality pass: 15 findings, 9 fixed, 4 known, 2 partly fixed (`docs/RESUME.md` section 7); second independent review of `fe10491`: no blocker, no code issue, 3 report corrections applied; smoke trainings and an EMA resume test re-run on `6ac9463`; third independent review of `c519474`: no blocker, 3 small findings fixed |
-
-Additions outside the ownership table, approved or found during verification: `tests/test_v3.py`, `ruff.toml`,
-`src/utils/run.py` (old runs load with the v3 switches off), one unused variable removed in `src/metrics.py`.
-Full report: `docs/RESUME.md`.
+- `SC_PRESET=none HF_HUB_OFFLINE=1 python -m pytest -q tests`: **2 failed, 9 passed** (135.78 s).
+  - `check_lora_ema` fails.
+  - `check_sd_fusion` fails at `FAIL checkpoint: only fusion. keys (40 keys)`.
+- `python -m compileall -q run.py src data scripts part2`: OK.
+- `ruff check .` (`~/miniconda3/envs/advance/bin/ruff`; `uv run ruff` cannot run here because ruff is not installed in uv): **26 errors** (2 fixable).

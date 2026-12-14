@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 from data.transforms import flip_points, flip_sample
+from src.models.zoom import bbox_crop
 
 
 def _margins(wh, cfg):
@@ -40,6 +41,14 @@ def _random_crop(img, xy, cfg):
     return img.crop((x0, y0, x0 + cw, y0 + ch)), xy - np.array([x0, y0])
 
 
+def _object_crop(img, xy, cfg):
+    """Crop around the box of the known points with the inference rule of zoom.bbox_crop, so training sees
+    the same object-centric views as object_zoom. xy [K, 2] are the points that define the box."""
+    return bbox_crop(img, xy, margin=cfg.get("aug_object_crop_margin", 0.25),
+                     min_frac=cfg.get("zoom_min_frac", 0.20), pct_low=cfg.get("zoom_pct_low", 5.0),
+                     pct_high=cfg.get("zoom_pct_high", 95.0))
+
+
 def _rotate(img, xy, angle_deg, margin):
     """Rotate about the centre (counter-clockwise, PIL convention). Also returns the points that are
     far enough from the padding: their distance to the original border is kept by the rotation."""
@@ -52,10 +61,17 @@ def _rotate(img, xy, angle_deg, margin):
     return img.rotate(angle_deg, resample=Image.BICUBIC, center=(cx, cy), fillcolor=fill), new, away_from_padding
 
 
-def _geometric(img, xy, cfg):
-    """One random crop/rotation of an image and its points [K, 2]. Returns (img, xy, keep [K])."""
+def _geometric(img, xy, cfg, box_xy=None):
+    """One random crop/rotation of an image and its points [K, 2]. Returns (img, xy, keep [K]).
+    box_xy: points that define the object crop box. Only pair mode passes it: the object crop, when it
+    fires (probability aug_object_crop_p), replaces the random crop of this image. Query mode never
+    object-crops, because the box of the single known target would be centred on the answer (label leak)."""
     keep = np.ones(len(xy), dtype=bool)
-    if cfg["aug_crop_prob"] and random.random() < cfg["aug_crop_prob"]:
+    object_p = cfg.get("aug_object_crop_p", 0.0)
+    if box_xy is not None and object_p and random.random() < object_p:
+        img, box = _object_crop(img, box_xy, cfg)
+        xy = xy - np.array(box[:2], dtype=np.float64)
+    elif cfg["aug_crop_prob"] and random.random() < cfg["aug_crop_prob"]:
         img, xy = _random_crop(img, xy, cfg)
     if cfg["aug_rotation_deg"] and random.random() < cfg["aug_rotation_prob"]:
         angle = random.uniform(-cfg["aug_rotation_deg"], cfg["aug_rotation_deg"])
@@ -127,7 +143,7 @@ def _geometric_pair(img, xy, owner, alive, cfg):
     would train the keypoints near the image border less). Returns (img, xy, keep [M], alive [K]); on
     rejection the original geometry, all kept."""
     for _ in range(cfg["aug_max_tries"]):
-        new_img, new_xy, keep = _geometric(img, xy, cfg)
+        new_img, new_xy, keep = _geometric(img, xy, cfg, box_xy=xy[alive[owner]])
         survives = alive & np.bincount(owner[keep], minlength=len(alive)).astype(bool)
         if (survives == alive).all():
             return new_img, new_xy, keep, survives
@@ -170,6 +186,6 @@ def augment_pair(item, cfg):
 
 def augmentation_enabled(cfg):
     """True when any augmentation besides the pair flip can change an image."""
-    return bool(cfg["aug_crop_prob"] or (cfg["aug_rotation_deg"] and cfg["aug_rotation_prob"])
+    return bool(cfg["aug_crop_prob"] or cfg.get("aug_object_crop_p", 0.0) or (cfg["aug_rotation_deg"] and cfg["aug_rotation_prob"])
                 or (cfg["aug_color_jitter"] and cfg["aug_color_prob"]) or cfg["aug_grayscale_prob"]
                 or cfg["aug_blur_prob"])

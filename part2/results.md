@@ -112,3 +112,45 @@ All runs share the exact same Part 1 LoRA + SAM 2.1 masks (`L = 0.9344`, `mean_m
 2. **Slide-13 Compliant Multi-Model Ensemble (if ensembles are desired later):** On `bench16`, combining `FF + FK + VC` raised `E` from `0.234 → 0.298` (`score_half1 = 0.6261`, projecting to `~0.56+` Kaggle LB) because all 3 models win on distinct edit types (`FF` removals/styles, `VC` geometric patterns, `FK` structure-preserving color/lighting).
 3. **Tighter zoom-crop (`min_side = 64`) on `VisualCloze-512`** to fix `VisualCloze`'s `< 2%` tiny-mask bottleneck.
 4. **Native multi-image editing model on L4 (`Qwen-Image-Edit-2509`):** Single model taking `[S, S', T]` directly for editing (zero VLM), though heavier than 12B FLUX on T4.
+
+---
+
+## 7. Planned (not yet run)
+
+Strategy 5 wiring from `docs/PLAN.md` (T4) and `docs/visual-edit-transfer-strategies.md` §5-§9. None of these runs exist
+yet, so there are no scores here. Gate each on `bench16` (both halves) and the 99 train examples before the LB.
+
+| Run | What changes vs row 6 (`0.58450`) | Flags (new defaults in **bold**) |
+|---|---|---|
+| **K1** | Edit-type router (per-example LD grid, Qwen modes, Qwen prompt template from `part2/analysis.py`), reranker v2, id-based seeds (P-W2), `--part1-run none` fix (P-W1), hard-mask `mean_dz` | **`--router on --rerank v2 --rerank-lambda-hf 0.05 --rerank-lambda-color 0.02 --rerank-hf-tau 0.05`**, `--calibrate off --no-g5`; no VLM (**default**) |
+| **K2** | K1 + G5 graph colour-transfer initialisation (`ld_g5_s*` candidates, colour/texture routes only) + magnitude calibration (`ld_cal_*`, one extra LD pass when `‖ΔT‖/‖ΔS‖ < 0.9` and `cos > 0.3`) | the new defaults: **`--router on --rerank v2 --calibrate on`** (G5 on unless `--no-g5`) |
+
+Commands (train `bench16`; test: `--split test`, no `--preset`, then `--stage ensemble` and `build-submission`):
+
+```bash
+# localization (unchanged): fused Part 1 LoRA + frozen DINOv2, SAM 2.1
+python -m part2.localize --split train --out-dir $LOC --sam-model facebook/sam2.1-hiera-base-plus \
+    --part1-run 20261123-115040_train --fuse-frozen
+# K1
+python -m part2.edit --stage edit --split train --backend qwen_image_edit --loc-dir $LOC --out-dir $K1_QWEN \
+    --no-lab --preset bench16 --calibrate off --no-g5
+python -m part2.edit --stage edit --split train --backend latent_diff --loc-dir $LOC --out-dir $K1_LD \
+    --no-lab --num-steps 24 --preset bench16 --calibrate off --no-g5
+python -m part2.edit --stage ensemble --split train --loc-dir $LOC --ensemble-dirs $K1_QWEN $K1_LD \
+    --out-dir $K1_ENS --preset bench16
+# K2: the same three commands without "--calibrate off --no-g5"
+```
+
+Every edit run now also writes `candidates_<split>.csv` (one row per candidate: `e_clip`, `hf`, `hf_ref`,
+`hf_excess`, `d_color`, `score`, `clip_ratio` / `clip_cos` when calibration was checked, `kind`, `chosen`), and with the
+router on, the per-example rows of `edit_<split>_metrics.json` hold `profile` and `route`.
+
+**Restoring the row 6 set-up:** `--router off --rerank v1 --calibrate off --no-g5 --vlm` restores the old selection
+logic and command line (CLI LD grid `--ld-scales 1.4 1.8 2.2 --ld-strengths 0.15 0.3`, all three Qwen modes,
+source-only VLM prompts, CLIP-only reranking). It does **not** give bit-identical `0.58450` outputs: per-example seeds
+now come from the example id (`seed + 1000 k + crc32(id) % 1000`, P-W2) and the `latent_diff` `mean_dz` normaliser
+is now taken over the hard source mask. Both fixes are not switchable.
+
+**Known open points before K1/K2:** the reranker v2 weights (`0.05`, `0.02`, τ `0.05`) and the router thresholds are
+initial values, not fitted; fit them on `bench16` half1 and check them on half2. VLM off may lower Qwen's E compared with
+row 6 (which used source-only VLM prompts): compare `--vlm` vs the router template on `bench16` first.

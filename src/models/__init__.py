@@ -66,17 +66,19 @@ class CorrespondenceModel(nn.Module):
 
     def forward(self, x):
         """Normalised images [B, 3, S, S] -> matching features [B, C, h, w]."""
+        # DIFT noise ensemble at evaluation only; training always uses one noise sample (sd branch, 0.74 checkpoint).
+        n_samples = 1 if self.training else self.cfg.get("sd_noise_samples", 1)
         if self.backbone is None:
             grid = int(self.cfg.get("sd_out_grid", self.sd_out_grid))
             out_hw = (grid, grid)
             if hasattr(self, "sd_adapter"):
                 feats = self.sd_adapter(self.sd.forward_multiscale(x), out_hw)
             else:
-                feats = self.sd(x, out_hw)
+                feats = self.sd(x, out_hw, n_samples)
             return self.head(feats)
         feats = self.head(self.backbone(x))
         if hasattr(self, "fusion"):
-            feats = self.fusion(feats, self.sd(x, feats.shape[-2:]))
+            feats = self.fusion(feats, self.sd(x, feats.shape[-2:], n_samples))
         return feats
 
     def pair_features(self, src_feats, trg_feats):

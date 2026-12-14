@@ -1,12 +1,17 @@
 """Fusion of DINOv2 and Stable Diffusion features (both L2-normalised per cell).
 
-"concat"      normalize(cat(dino, sd_concat_weight * sd)): no parameters, the frozen gate.
-"adapter"     normalize(dino + adapter(sd)): 1x1 conv sd_dim -> dino_dim, adapter_layers residual
-              bottleneck blocks, then a 1x1 conv whose weight and bias start at zero, so at
-              initialisation fused == dino exactly and training starts from the DINOv2 model.
-"adapter_mix" the same adapter s = adapter(sd), merged by a learned 1x1 conv:
-              normalize(mix(cat(dino, s))), mix: 2 * dino_dim -> dino_dim initialised as [I | I]
-              so update 0 == "adapter" == dino.
+"concat"  normalize(cat(dino, sd_concat_weight * sd)): no parameters, the frozen gate.
+"adapter" normalize(dino + adapter(sd)): 1x1 conv sd_dim -> dino_dim, adapter_layers residual
+          bottleneck blocks, then a 1x1 conv whose weight and bias start at zero, so at
+          initialisation fused == dino exactly and training starts from the DINOv2 model.
+"adapter_mix" the same adapter s = adapter(sd), but merged by a learned 1x1 conv:
+          normalize(mix(cat(dino, s))), mix: 2 * dino_dim -> dino_dim. mix starts as [I | I] (identity on
+          both halves), so mix(cat(dino, s)) == dino + s: the "adapter" model, and dino while out is zero.
+          The s half must not start at zero: with out also zero, the SD branch would get no gradient at all.
+No LayerNorm anywhere: the last step is only the parameter-free L2 normalisation that cosine matching needs.
+adapter_layers 0 = no bottleneck, only a linear projection of each SD cell (out(inp(sd))).
+adapter_bottleneck True: the adapter works at width adapter_dim (inp: sd_dim -> adapter_dim, out:
+          adapter_dim -> dino_dim) instead of dino_dim, which makes it much smaller.
 """
 
 import torch
@@ -56,6 +61,20 @@ class Fusion(nn.Module):
                 eye = torch.eye(dino_dim).unsqueeze(-1).unsqueeze(-1)
                 self.mix.weight.copy_(torch.cat([eye, eye], dim=1))
                 self.mix.bias.zero_()
+
+    @torch.no_grad()
+    def mix_stats(self):
+        """adapter_mix only: how far W_d and W_s moved from I (relative Frobenius norm), and |b|, for W&B."""
+        if self.kind != "adapter_mix":
+            return {}
+        dim = self.mix.out_channels
+        w = self.mix.weight[:, :, 0, 0]
+        eye = torch.eye(dim, device=w.device, dtype=w.dtype)
+        scale = dim ** 0.5  # ||I||_F
+        return {"fusion/mix_wd_dev": float((w[:, :dim] - eye).norm() / scale),
+                "fusion/mix_ws_dev": float((w[:, dim:] - eye).norm() / scale),
+                "fusion/mix_ws_over_wd": float(w[:, dim:].norm() / w[:, :dim].norm()),
+                "fusion/mix_bias_norm": float(self.mix.bias.norm())}
 
     def forward(self, dino_feats, sd_feats):
         """[B, C_dino, h, w] and [B, C_sd, h, w] -> fused [B, out_dim, h, w], L2-normalised."""

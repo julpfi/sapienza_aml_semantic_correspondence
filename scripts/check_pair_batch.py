@@ -4,7 +4,7 @@
 
 Prints PASS/FAIL per check and exits non-zero on a failure. Uses the local training data, no network,
 no model download: the v2-equivalence checks run src/train.py and its v2 (e5cedb8) version (git show) on a tiny
-random convolution in place of DINOv2.
+random convolution in place of DINOv2. Without git or that commit, those checks print SKIP.
 """
 
 import ast
@@ -39,17 +39,21 @@ def report(name, ok, detail=""):
 
 
 def base_cfg(**overrides):
-    """BASE with the v2 training values (V2_TRAINING): the v2-equivalence checks compare against v2 settings."""
-    cfg = get_config()
+    """BASE with the v2 training values (V2_TRAINING): the v2-equivalence checks compare against v2 settings.
+    Preset "none", whatever ACTIVE_PRESET / SC_PRESET say."""
+    cfg = get_config("none")
     cfg.update(V2_TRAINING)
     cfg.update(wandb_mode="disabled", **overrides)
     return cfg
 
 
 def load_head_module(rel_path, name, folder):
-    """Import the v2 (e5cedb8) version of a repo file under another module name."""
-    source = subprocess.run(["git", "show", f"e5cedb8:{rel_path}"], cwd=REPO_ROOT, check=True,
-                            capture_output=True, text=True).stdout
+    """Import the v2 (e5cedb8) version of a repo file under another module name; (None, None) without git / history."""
+    try:
+        source = subprocess.run(["git", "show", f"e5cedb8:{rel_path}"], cwd=REPO_ROOT, check=True,
+                                capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None, None
     path = Path(folder) / f"{name}.py"
     path.write_text(source)
     spec = importlib.util.spec_from_file_location(name, path)
@@ -349,14 +353,18 @@ def check_pair_batch_loss():
 def main():
     with tempfile.TemporaryDirectory() as folder:
         head_train, source = load_head_module("src/train.py", "train_head", folder)
-        head_train.SOURCE = source
         head_loss, _ = load_head_module("src/models/loss.py", "loss_head", folder)
         check_pair_dataset()
-        check_matching_loss_unchanged(head_loss)
+        if head_loss is not None:
+            check_matching_loss_unchanged(head_loss)
         check_pair_loss_equals_matching_loss()
         check_hard_negatives()
         check_augment_pair()
-        check_v2_equivalence(head_train)
+        if head_train is not None:
+            head_train.SOURCE = source
+            check_v2_equivalence(head_train)
+        else:
+            print("SKIP  v2 (e5cedb8) loss and training equivalence (git or the commit is not available)")
         check_pair_batch_loss()
     print(f"\n{'ALL PASS' if not FAILED else f'{len(FAILED)} FAILED: ' + '; '.join(FAILED)}")
     sys.exit(1 if FAILED else 0)

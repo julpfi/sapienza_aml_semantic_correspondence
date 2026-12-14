@@ -27,7 +27,7 @@ def check(name, ok, detail=""):
 
 def main():
     torch.manual_seed(0)
-    cfg = get_config()
+    cfg = get_config("none")  # BASE, whatever ACTIVE_PRESET / SC_PRESET say
     cfg.update({"image_size": 224, "device": "cpu", "fusion": "none", "cross_transform": True,
                 "cross_dim": 64, "cross_heads": 4, "cross_dropout": 0.05})
 
