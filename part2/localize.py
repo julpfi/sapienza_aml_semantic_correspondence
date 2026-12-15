@@ -595,8 +595,12 @@ class Part2Localizer:
         best_mask = comp_mask
         best_score = -1e9
         best_dice = 0.0
+        max_img_area = float(IMAGE_SIZE * IMAGE_SIZE)
         for cand, sam_iou in cands:
             if not cand.any():
+                continue
+            # Reject whole-frame SAM background snaps when the expected part is substantially smaller
+            if float(cand.sum()) > 0.85 * max_img_area and expected_comp_area < 0.70 * max_img_area:
                 continue
             dice = soft_dice(cand, local_prob)
             area_pen = abs(math.log((float(cand.sum()) + 10.0) / (expected_comp_area + 10.0)))
