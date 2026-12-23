@@ -117,7 +117,7 @@ All runs share the exact same Part 1 LoRA + SAM 2.1 masks (`L = 0.9344`, `mean_m
 
 ## 7. Planned (not yet run)
 
-Strategy 5 wiring from `docs/PLAN.md` (T4) and `docs/visual-edit-transfer-strategies.md` §5-§9. None of these runs exist
+Strategy 5 wiring from `docs/PLAN.md` (T4) and `docs/decisions.md` (D-015). None of these runs exist
 yet, so there are no scores here. Gate each on `bench16` (both halves) and the 99 train examples before the LB.
 
 | Run | What changes vs row 6 (`0.58450`) | Flags (new defaults in **bold**) |

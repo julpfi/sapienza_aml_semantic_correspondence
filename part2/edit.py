@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageFilter
 
 from part2.metric import (
     IMAGE_SIZE,
@@ -137,7 +137,7 @@ def _score_candidates_robust(
 
 # ---------------------------------------------------------------------------
 # Strategy 5 wiring: seeds, reranker v2, router, magnitude calibration
-# (docs/visual-edit-transfer-strategies.md §5, §6.3, §6.6, §6.7; docs/PLAN.md T4)
+# (D-015 in docs/decisions.md; docs/PLAN.md T4)
 # ---------------------------------------------------------------------------
 
 CANDIDATE_CSV_FIELDS = (

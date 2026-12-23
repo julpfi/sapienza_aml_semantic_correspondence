@@ -1,6 +1,6 @@
 """Graph-Fourier analysis of a demonstrated edit S -> S' inside the source mask MS (CPU only).
 
-Spec: docs/visual-edit-transfer-strategies.md sections 4 to 6.
+Decision record: D-015 in docs/decisions.md.
 
 Graph nodes are the pixels of the mask dilated by 1 px, so the background never enters the analysis. Edge weights
 come from the first image only (S, or T for the target graph), so S and S' share one basis. Signals are Lab.

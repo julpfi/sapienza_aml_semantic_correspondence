@@ -148,7 +148,7 @@ BASE = {
     "feat_upsample": 2,                # bilinear upsampling of the target feature map
     "csls_weight": 0.0,                # >0 subtracts CSLS hubness baseline (top-k mean src sim per trg cell)
     "csls_k": 10,                      # number of top source patches averaged for CSLS hubness
-    # C1 of docs/up_to_date.md (inference only; the sweep picks the values). 0 = off for each.
+    # C1, D-014 in docs/decisions.md (inference only; the sweep picks the values). 0 = off for each.
     "graph_smooth_t": 0.0,             # G1 heat diffusion on the target similarity map, total diffusion time t:
                                        # graph_smooth_steps explicit steps sim <- sim - (t / steps) * L sim, L = normalised
                                        # Laplacian of 4-neighbour cells weighted by feature cosine; >= 0, keep t / steps < 1
@@ -175,7 +175,7 @@ BASE = {
     "layer_decay": 0.75,               # block i from the top gets lr_backbone * layer_decay**i (block 10: 1.125e-5)
     "warmup_epochs": 1.5,              # v2: 1.0. OneCycleLR warmup length in epochs; the peak lr is its last update
     "weight_decay": 0.05,              # AdamW, on every trained parameter (see wd_exclude_norm_bias)
-    # C2 / W5 of docs/up_to_date.md: True = no weight decay on biases, norm weights (params with ndim <= 1) and the
+    # C2 / W5, D-013 in docs/decisions.md: True = no weight decay on biases, norm weights (params with ndim <= 1) and the
     # fusion mix conv weight (starts at [I | I]; decay would pull it towards 0, not towards I). False = old behaviour.
     "wd_exclude_norm_bias": False,
     "grad_clip": 10.0,                 # max total gradient norm
@@ -252,7 +252,7 @@ BASE = {
     "lr_adapter": 3e-4,                # peak lr of the adapter (the old head at 1e-3 flattened the maps); used with fusion only
     "lr_mix": 1e-4,                    # "adapter_mix": peak lr of the mix conv, its own group (W&B lr/mix); None = in the adapter group.
                                        # Below lr_adapter: mix starts at [I | I] and also multiplies the DINOv2 features
-    # C2 / W2 of docs/up_to_date.md: True = SD block maps larger than the feature grid (up-block 2: 92 -> 46 cells) are
+    # C2 / W2, D-013 in docs/decisions.md: True = SD block maps larger than the feature grid (up-block 2: 92 -> 46 cells) are
     # downsampled with an antialiased bilinear filter (F.interpolate antialias=True); upsampling is unchanged.
     # False = plain bilinear (old behaviour, the 0.74 checkpoint). Changes the features: needs a new training run.
     "sd_antialias_pool": False,
@@ -290,7 +290,7 @@ BASE = {
     "aug_blur_prob": 0.05,             # v2: 0.1
     "aug_edge_margin": 14,             # px in resized space: points closer to the border reject the augmentation
     "aug_max_tries": 3,
-    # C2 / W3 of docs/up_to_date.md: object-centric crop of both images (zoom-like framing in training, to match the
+    # C2 / W3, D-013 in docs/decisions.md: object-centric crop of both images (zoom-like framing in training, to match the
     # 2-stage object_zoom at test). Box = 5-95 % percentile box of the pair's source points + aug_object_crop_margin,
     # same rule as zoom.bbox_crop. Probability in [0, 1]; 0 = off (old behaviour).
     "aug_object_crop_p": 0.0,
@@ -315,7 +315,7 @@ BASE = {
     "sweep_soft_temperature": [0.02, 0.04],
     "sweep_image_size": [],            # e.g. [644, 756, 840, 952] (multiples of 14); [] = image_size only
     "sweep_model_id": [],              # e.g. ["facebook/dinov2-base", "facebook/dinov2-large"]; [] = model_id only
-    # C1 inference keys (docs/up_to_date.md), swept by src/sweep.py: list of values, None = only the current value.
+    # C1 inference keys (D-014 in docs/decisions.md), swept by src/sweep.py: list of values, None = only the current value.
     "sweep_csls_weight": None,         # e.g. [0.0, 0.5, 1.0]
     "sweep_graph_smooth_t": None,      # e.g. [0.0, 0.1, 0.2]
     "sweep_pair_consistency_weight": None,  # e.g. [0.0, 0.5, 1.0]
@@ -347,7 +347,7 @@ V3_OFF = {
 }
 
 # v2 values of the training, augmentation and fusion keys that D-008 changed. BASE updated with these = the v2 training
-# (run R0 of docs/experiments-sd.md; also what the v2-equivalence checks use). The matching keys stay as in BASE
+# (run R0 of the SD experiments; also what the v2-equivalence checks use). The matching keys stay as in BASE
 # (soft_window 11, soft_temperature 0.02), so every run of the matrix is compared at the same matching settings.
 V2_TRAINING = {
     "loss": "soft_ce", "epochs": 5, "warmup_epochs": 1.0, "loss_temperature_epochs": 2.0,
@@ -416,7 +416,7 @@ UNIFIED_LORA_LARGE_SD = {
 # D-011: UNIFIED_LORA_LARGE_SD with a learned 1x1 conv merging DINOv2 and the adapter output; starts as the adapter model.
 # Training augmentation: pair flip (flip_augment) on; rotation 25 deg and crop [0.45, 1.0] from UNIFIED_LORA, the
 # other aug_* probabilities from BASE. flip_test = mirrored-source test at evaluation. grad_clip 15: the SD adapter
-# raises the global gradient norm (docs/explaination.md section 6).
+# raises the global gradient norm.
 # One bottleneck block (adapter_layers 1; 0 = linear projection only). The mix conv has its own lr (lr_mix).
 # Loss temperature: linear ramp 0.07 -> 0.02 over the first 3 epochs.
 # sd branch c5cf55d: 0.74 LB. Keep this dict unchanged: it reproduces that checkpoint.
@@ -433,7 +433,7 @@ UNIFIED_LORA_LARGE_SD_MIX = {
     "grad_clip": 15.0,
 }
 
-# C2 of docs/up_to_date.md: UNIFIED_LORA_LARGE_SD_MIX plus object-centric crop augmentation (W3), no weight decay on
+# C2, D-013 in docs/decisions.md: UNIFIED_LORA_LARGE_SD_MIX plus object-centric crop augmentation (W3), no weight decay on
 # norms / biases / the mix conv (W5) and antialiased SD pooling (W2). Changes features and training: needs a new run.
 UNIFIED_LORA_LARGE_SD_MIX_V2 = {
     **UNIFIED_LORA_LARGE_SD_MIX,

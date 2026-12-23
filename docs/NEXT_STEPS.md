@@ -62,6 +62,5 @@ Commands are in `part2/results.md` §7.
 
 ## 5. Clean-up you may want
 
-- `docs/backup_2026-12-13/` holds the pre-run copies for undo. Delete it once the changes are accepted.
-- `graphify-out/` is not gitignored.
-- `part2/advance.lnk` is an untracked Windows shortcut that this run did not create.
+- `part2/advance.lnk` (Windows shortcut), `docs/literature/.Rhistory` (empty) and `graphify-out/` (generated) are now in
+  `.gitignore`; if git already tracks them, untrack them with `git rm --cached`.

@@ -1,52 +1,60 @@
-# AML Challenge 2026/27: semantic correspondence and visual edit transfer
+# Semantic correspondence and visual edit transfer
 
-Our code for the two parts of the AML Challenge.
+Our solution to the two parts of the AML Challenge 2026/27, built on DINOv2 and Stable Diffusion.
 
-| Part | Kaggle competition | Task | Score | Code |
-|---|---|---|---|---|
-| 1 | [aml-challenge-2026-27](https://www.kaggle.com/competitions/aml-challenge-2026-27/overview) | source image + source point + target image → the matching point on the target | PCK@0.10 | `run.py`, `src/`, `data/` |
-| 2 | [aml-challenge-2026-27-part-2](https://www.kaggle.com/competitions/aml-challenge-2026-27-part-2/overview) | S, edited S′, edit mask MS, target T → T with the same edit + the edited part's centroid | `0.30 L + 0.50 E + 0.20 B` | `part2/` |
+| Part | Task | Metric | Best leaderboard score |
+|---|---|---|---:|
+| [1](https://www.kaggle.com/competitions/aml-challenge-2026-27/overview) | Given a point on a source image, find the matching point on another object of the same category | PCK@0.10 | **0.74** |
+| [2](https://www.kaggle.com/competitions/aml-challenge-2026-27-part-2/overview) | Given an image before and after an edit, apply the same edit to a new image | 0.30 L + 0.50 E + 0.20 B | **0.5845** |
 
-Part 2 reuses the best Part 1 model to find the edited part in T, so run Part 1 first.
+L = localization of the edited part, E = edit transfer, B = background preservation.
 
-**How to run everything: [docs/RUN.md](docs/RUN.md).**
+## How it works
 
-## Structure
-
-```text
-run.py            Part 1 entry point: --mode train | evaluate | submit  [--preset P | --run RUN_ID]
-src/config.py     BASE settings, named PRESETS, runtime paths (local / Colab / Kaggle)
-src/models/       DINOv2/DINOv3 backbone + LoRA, SD 2.1 features and fusion, matching, zoom, losses
-src/              train, evaluate, predict, metrics, augmentation, diagnostics, utils
-data/             Part 1 dataset code (data/raw/ = download, not in git)
-part2/            Part 2: localize.py (DINOv2 + SAM 2.1), edit.py (diffusion backends + CLIP rerank),
-                  latent_diff.py (SD3.5 latent edit transfer), metric.py (score replica + submission),
-                  results.md (experiment log)
-scripts/          Colab setup, data / weight download, Kaggle submit, compare_runs.py, check_*.py
-colab/            run.ipynb (Part 1), part2_run.ipynb (Part 2)
-notebooks/        kaggle_run.ipynb (offline Part 1 submission)
-docs/             RUN.md, decisions.md, PLAN.md, literature/
-outputs/<run_id>/ one folder per run (not in git)
+```mermaid
+flowchart LR
+  subgraph P1["Part 1: find the matching point"]
+    A[Source + target image] --> B[DINOv2-L + LoRA]
+    A --> C[Stable Diffusion 2.1 features]
+    B --> D[Learned fusion]
+    C --> D
+    D --> E[Similarity + object zoom] --> F[Matching point]
+  end
+  subgraph P2["Part 2: transfer the edit"]
+    G[Part 1 LoRA model + SAM 2.1] --> H[Mask of the part to edit] --> I[Qwen-Image-Edit + SD3.5 latent difference] --> J[Edited target]
+  end
+  B -. localizer .-> G
 ```
 
-## Quick start (local)
+## Quick start
 
 ```bash
 conda env create -f environment.yml && conda activate advance
-cp .env.example .env                                   # Kaggle / W&B / HF keys
-python scripts/kaggle_io.py download                   # Part 1 data
-python scripts/kaggle_io.py download --part 2          # Part 2 data
-python run.py --mode evaluate --preset none            # Part 1 frozen baseline (val PCK@0.10 ≈ 41)
-python -m part2.metric trivial-baseline --split train  # Part 2 copy baseline
+cp .env.example .env                          # add your Kaggle, Hugging Face and W&B keys
+python scripts/kaggle_io.py download          # Part 1 data (add --part 2 for Part 2)
+python run.py --mode evaluate --preset none   # Part 1 baseline: frozen DINOv2
 ```
 
-Training and Part 2 editing need a GPU: use the Colab notebooks (`colab/run.ipynb`, `colab/part2_run.ipynb`).
-Push your changes first, because Colab pulls the code from GitHub. Runs are saved to your Google Drive
-under `aml_semantic_correspondence/outputs`.
+Training and image editing need a GPU: use [colab/run.ipynb](colab/run.ipynb) for Part 1 and
+[colab/part2_run.ipynb](colab/part2_run.ipynb) for Part 2. All commands are in [docs/RUN.md](docs/RUN.md).
 
-## Results so far
+## Repository
 
-| Part | Best | Source |
-|---|---|---|
-| 1 | LB ≈ 0.70, preset `unified_lora_large` (DINOv2-L + LoRA + object zoom) | comments in `src/config.py` |
-| 2 | LB 0.58450, Qwen-Image-Edit + `latent_diff`, Part 1 LoRA + SAM 2.1 localization | `part2/results.md` |
+| Path | Content |
+|---|---|
+| `run.py` | Part 1 entry point: train, evaluate, submit |
+| `src/` | Part 1 models, training, matching and settings (`src/config.py`) |
+| `part2/` | Part 2 localization, editing and metric |
+| `data/`, `splits/` | Dataset code and validation splits (the images are not included) |
+| `colab/`, `notebooks/` | Notebooks for Colab and Kaggle |
+| `scripts/`, `tests/` | Setup and download tools, checks and test suite |
+| `docs/` | Guides, decisions and architecture blueprints |
+
+## Read more
+
+- [Part 2 experiments and results](part2/results.md)
+- [Design decisions](docs/decisions.md)
+- [Architecture of the current Part 1 preset](docs/blueprints/unified_lora_large_sd_mix_v2/blueprint.md), layer by layer
+  (the 0.74 score is from the earlier preset `unified_lora_large_sd_mix`)
+
+Run the tests with `python -m pytest tests -q`.

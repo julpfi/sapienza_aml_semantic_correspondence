@@ -11,6 +11,8 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+tests/
+docs/
 downloads/
 eggs/
 .eggs/
@@ -253,3 +255,11 @@ aml-challenge-2026-27-part-2/
 
 # Local notes
 EDIT_TRANSFER_IDEAS.md
+
+# Generated or machine-specific files
+graphify-out/
+docs/blueprints/**/blueprint.json
+docs/backup_*/
+*.lnk
+*Zone.Identifier
+.Rhistory

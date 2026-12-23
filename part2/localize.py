@@ -313,7 +313,7 @@ class _DinoFeatureExtractor:
 
         self.device = device
         self.image_size = int(image_size)
-        self.layers = tuple(int(l) for l in layers)
+        self.layers = tuple(int(layer) for layer in layers)
         self.part1_model = None
         self.model = None
 

@@ -1,6 +1,9 @@
 """Synthetic checks of graph_smooth, rerank_candidates (G2, cycle), the zero-weight identity and the
 object-centric crop augmentation. CPU only, no data, no weights.
 
+The comparison with the pre-change matching.py and zoom.py needs their copies in docs/backup_2026-12-13/; without
+them, those checks print SKIP.
+
     HF_HUB_OFFLINE=1 python scripts/check_matching_c1.py
 """
 
@@ -24,6 +27,8 @@ from src.models.matching import FeatureCache, graph_smooth, predict_from_feature
 from src.models.zoom import bbox_crop, predict_with_zoom  # noqa: E402
 
 BACKUP = REPO_ROOT / "docs" / "backup_2026-12-13" / "src" / "models"
+
+HAS_BACKUP = all((BACKUP / f"{name}.py").exists() for name in ("matching", "zoom"))
 
 FAILED = []
 
@@ -77,12 +82,15 @@ def zoom_sample(i):
             "src_xy": np.array([150.0 + 20 * i, 120.0], dtype=np.float32)}
 
 
-def check_zoom_defaults_and_cache():
-    old_matching, old_zoom = load_backup_pair()
-    model = FakeModel()
+def zoom_cfg():
     cfg = get_config("none")
     cfg.update(image_size=160, object_zoom=True, flip_test=False, zoom_stage1_weight=0.15)
-    same, cropped = True, 0
+    return cfg
+
+
+def check_zoom_defaults():
+    old_matching, old_zoom = load_backup_pair()
+    model, cfg, same = FakeModel(), zoom_cfg(), True
     for i in range(4):
         sample = zoom_sample(i)
         old_pred, _ = old_zoom.predict_with_zoom(model, sample, cfg)
@@ -97,6 +105,9 @@ def check_zoom_defaults_and_cache():
         same &= bool(np.array_equal(a, b))
     report("predict_from_features identical to the pre-change module (loaded by path)", same)
 
+
+def check_zoom_cache():
+    model, cfg, cropped = FakeModel(), zoom_cfg(), 0
     cache = FeatureCache(200)
     sample = zoom_sample(0)
     predict_with_zoom(model, sample, cfg, cache)
@@ -125,6 +136,10 @@ def check_defaults_identical():
                     "pair_consistency_topk": 5, "cycle_check_weight": 0.0}
         out = predict_from_features(src, trg, src_xy, (400, 300), (500, 400), explicit, False, ctx, ctx)
         report(f"defaults identical ({matcher})", np.array_equal(ref, out))
+
+
+def check_graph_smooth_off():
+    trg = torch.nn.functional.normalize(torch.randn(32, 10, 10), dim=0)
     sim = torch.randn(2, 10, 10)
     report("graph_smooth t=0 returns the same object", graph_smooth(sim, trg, 0.0, 10) is sim)
     report("graph_smooth steps=0 is off", graph_smooth(sim, trg, 2.0, 0) is sim)
@@ -254,13 +269,18 @@ def check_object_crop():
 
 def main():
     start = time.time()
-    check_defaults_identical()
+    if HAS_BACKUP:
+        check_defaults_identical()
+        check_zoom_defaults()
+    else:
+        print("SKIP  comparison with the pre-change matching.py / zoom.py (docs/backup_2026-12-13/ is not available)")
+    check_graph_smooth_off()
     check_graph_smooth()
     check_g2()
     check_g2_mirrored()
     check_cycle()
     check_cycle_mirrored()
-    check_zoom_defaults_and_cache()
+    check_zoom_cache()
     check_object_crop()
     elapsed = time.time() - start
     report("runtime under 60 s", elapsed < 60, f"{elapsed:.1f} s")
